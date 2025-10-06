@@ -174,7 +174,7 @@ class BatchCondition():
     
 
 class MannWhitneyU_frommultidf():
-    def __init__(self, multi_df, exp, control, bonferroni, N_bonf_tests, multi_level=0):
+    def __init__(self, multi_df, exp, control=None, bonferroni=False, N_bonf_tests=1, multi_level=0, axis=1, alternative='two-sided'):
         self.multi_df = multi_df
         self.exp = exp
         self.control = control
@@ -182,6 +182,8 @@ class MannWhitneyU_frommultidf():
         self.N_bonf_tests = N_bonf_tests
         self.multi_level = multi_level
         self.conditions = self.multi_df.columns.get_level_values(self.multi_level).unique()
+        self.axis = axis
+        self.alternative = alternative
         self.init_csv()
 
     def init_csv(self):
@@ -190,18 +192,25 @@ class MannWhitneyU_frommultidf():
                                                      'Mean Rank', 'Sum Rank', 
                                                      'U1', 'U2', 'Mann-Whitney U', 
                                                      'p', 'number of tests', 'bonferroni p'])
-    def test(self, cond):
-        U1s, ps = stats.mannwhitneyu(self.multi_df[self.control], self.multi_df[cond], axis=1, nan_policy='omit')
-        ps_adjusted = ps*self.N_bonf_tests
+    def test(self, cond, control=None):
+        if control is None:
+            assert self.control is not None, 'control must be defined.'
+            control = self.control
+
+        U1s, ps = stats.mannwhitneyu(self.multi_df[control], self.multi_df[cond], axis=self.axis, nan_policy='omit', alternative=self.alternative)
+        if self.bonferroni:
+            ps_adjusted = ps*self.N_bonf_tests
+        else:
+            ps_adjusted = np.nan
         
-        cond_n = np.count_nonzero(~np.isnan(self.multi_df[cond]), axis=1)
-        pop_n = np.count_nonzero(~np.isnan(self.multi_df[self.control]), axis=1)
+        cond_n = np.count_nonzero(~np.isnan(self.multi_df[cond]), axis=self.axis)
+        pop_n = np.count_nonzero(~np.isnan(self.multi_df[control]), axis=self.axis)
 
         U2s = pop_n*cond_n - U1s
         Us = np.min((U1s, U2s), axis=0)
 
-        rank_multi = pd.concat([self.multi_df[self.control], self.multi_df[cond]], axis=1,
-                           keys={'pop':self.multi_df[self.control].columns, 'cond':self.multi_df[cond].columns,})
+        rank_multi = pd.concat([self.multi_df[control], self.multi_df[cond]], axis=1,
+                           keys={'pop':self.multi_df[control].columns, 'cond':self.multi_df[cond].columns,})
         cond_idx, = np.where(rank_multi.columns.get_level_values(0)=='cond')
         ranks = stats.rankdata(rank_multi, axis=1, nan_policy='omit')
         cond_ranks = ranks[:,cond_idx]
@@ -210,7 +219,7 @@ class MannWhitneyU_frommultidf():
 
         # create dict of current condition
         stats_cond = {'Experiment': [self.exp]*self.multi_df.shape[0], 
-                      'Population': [self.control]*self.multi_df.shape[0], 
+                      'Population': [control]*self.multi_df.shape[0], 
                       'Condition': [cond]*self.multi_df.shape[0], 
                       'State': self.multi_df.index, 
                       'N': cond_n, 
