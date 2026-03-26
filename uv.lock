@@ -1457,7 +1457,7 @@ wheels = [
 ]
 
 [[package]]
-name = "pyro-hmm"
+name = "HHMM"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
