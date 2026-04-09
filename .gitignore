@@ -5,6 +5,11 @@ build/
 dist/
 wheels/
 *.egg-info
+functions/__pycache__/
 
 # Virtual environments
 .venv
+
+#logs
+*.err
+*.out

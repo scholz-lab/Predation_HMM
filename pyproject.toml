@@ -3,21 +3,22 @@ name = "HHMM"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = "==3.9.12"
 dependencies = [
-    "arviz>=0.23.4",
+    "arviz<=0.19",
     "funsor>=0.4.5",
     "graphviz>=0.21",
-    "jax>=0.9.0.1",
-    "matplotlib>=3.10.8",
-    "numpy>=2.4.2",
-    "numpyro>=0.20.0",
-    "pandas>=3.0.0",
-    "pyro-ppl>=1.9.1",
-    "torch>=2.10.0",
+    "jax[cuda12]>=0.4.30",
+    "jaxlib>=0.4.30",
+    "matplotlib>=3.9.4",
+    "numpy>=2.0.2",
+    "numpyro>=0.19.0",
+    "pandas>=2.3.3",
+    "submitit>=1.5.4",
+    "torch",
 ]
 
 [dependency-groups]
 dev = [
-    "ipykernel>=7.2.0",
+    "ipykernel",
 ]
