@@ -15,12 +15,13 @@ import jax.numpy as jnp
 from jax.scipy.special import logsumexp
 
 # model 7: working numpyro hmm model with survival emissions depending on durations
-def hmm_model(data=None, data_dim=6, hidden_dim=3, emission_known=None, ): #transition_probs=None, emission_probs=None, weights_conc=None
+def hmm_model(data=None, data_dim=6, hidden_dim=3, emission_known=None, subsample_size=None): #transition_probs=None, emission_probs=None, dur_poisson=None
     num_sequences = data.shape[0]
-    len_sequences = jnp.array([jnp.sum(d>=0) for d in data])
+    len_sequences = jnp.sum(data>=0, axis=1)
 
+    @jax.jit
     def survival(seq, x, y_prev, d_y_prev):
-        duration_dist = dist.Poisson(weights_conc)
+        duration_dist = dist.Poisson(dur_poisson)
         
         emiss_survival = jnp.clip(1 - duration_dist.cdf(d_y_prev[seq][...,None]), 1e-10, 1) #extend d_y_prev[seq] with one dimension
 
@@ -61,7 +62,7 @@ def hmm_model(data=None, data_dim=6, hidden_dim=3, emission_known=None, ): #tran
     latent_plate = numpyro.plate("latent", hidden_dim, dim=-1)
     duration_plate = numpyro.plate("duration", data_dim, dim=-1)
     obs_plate = numpyro.plate("observation", 1, dim=-1)
-    seq_plate = numpyro.plate("sequence", num_sequences, dim=-2)
+    seq_plate = numpyro.plate("sequence", num_sequences, subsample_size=subsample_size, dim=-2)
 
     ### define variables
     with latent_plate:
@@ -77,7 +78,7 @@ def hmm_model(data=None, data_dim=6, hidden_dim=3, emission_known=None, ): #tran
     #emission_probs = cond(emission_known is None, sample_emission, set_emission, None)
 
     with duration_plate:
-        weights_conc = numpyro.sample('weights_conc', dist.Normal(7, 5))
+        dur_poisson = numpyro.sample('dur_poisson', dist.Normal(7, 5))
     ###
 
     with seq_plate as seq:
