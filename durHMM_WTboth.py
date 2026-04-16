@@ -48,7 +48,6 @@ logging.basicConfig(
 logger = logging.getLogger(logfile)
 logger.info(f'Script run at {date} {timestr}, comptime used as random key: {comptime}')
 
-
 # Automatically detects Slurm environment variables
 #jax.distributed.initialize()
 # Verify GPU availability
@@ -97,9 +96,8 @@ logger.info(f"Converted data to jax array and shuffled.")
 sharding = PositionalSharding(mesh_utils.create_device_mesh((n_gpus,)))
 data_obs = jnp.pad(data_obs, pad_width=(0,data_obs.shape[0]%2), mode='constant', constant_values=-1)
 data_obs = jax.device_put(data_obs, sharding.reshape(n_gpus, 1))"""
-# Identify all local GPUs
-local_devices = jax.local_devices() # Returns list of 4 GPUs
-mesh = Mesh(local_devices, axis_names=('data',))
+local_devices = jax.local_devices() # local GPUs
+mesh = Mesh(local_devices, axis_names=('data',)) 
 sharding = NamedSharding(mesh, P()) 
 data_obs = jax.device_put(data_obs, sharding)
 

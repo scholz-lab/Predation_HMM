@@ -5,7 +5,7 @@
 #SBATCH -J numpyro_train    #job name
 #SBATCH --partition=GPU     #partition
 #SBATCH --nodes=1           #number of nodes
-#SBATCH --gpus=4   #number of gpus per node
+#SBATCH --gpus=4            #number of gpus per node
 #SBATCH --mem=0             #real memory required per node, 0 grants access to all memory on each node
 #SBATCH --time=1-00:00:00   #runtime
 
