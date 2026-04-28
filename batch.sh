@@ -8,7 +8,7 @@
 #SBATCH --cpus-per-task=4   #number of cpus requested per task
 ##SBATCH --gpus=4            #number of gpus per node
 #SBATCH --mem=0             #real memory required per node, 0 grants access to all memory on each node
-#SBATCH --time=1-00:00:00   #runtime
+#SBATCH --time=0-02:00:00   #runtime
 
 source .venv/bin/activate
 
