@@ -6,8 +6,8 @@ if 'SLURM_GPUS_ON_NODE' in os.environ:
 elif 'SLURM_STEP_TASKS_PER_NODE' in os.environ:
     ntasks = os.environ['SLURM_CPUS_PER_TASK']
 else:
-    ntasks = 8
-os.environ['XLA_FLAGS'] = f'--xla_force_host_platform_device_count={ntasks}'
+    ntasks = 1
+#os.environ['XLA_FLAGS'] = f'--xla_force_host_platform_device_count={ntasks}'
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -119,9 +119,10 @@ with numpyro.handlers.seed(rng_seed=0):
     trace = numpyro.handlers.trace(hmm_model_fb).get_trace(data_obs)
 logger.info(numpyro.util.format_shapes(trace))
 
-nuts_kwargs={'max_tree_depth': 15, 'init_strategy':init_to_custom(values={'dur_poisson':init_dur})}#, 'dense_mass':True}
+nuts_kwargs={'max_tree_depth': 15, 'init_strategy':init_to_custom(values={'transition_logits':jnp.log(jnp.eye(3)*.9+.1),
+                                                                          'dur_poisson':init_dur}), 'dense_mass':True}
 hmcecs_kwargs=None#{'num_blocks':40}
-mcmc_kwargs={'num_warmup':500, 'num_samples':500, 'progress_bar':False, 'thinning':1, 'num_chains':ntasks, 'chain_method':'parallel'}
+mcmc_kwargs={'num_warmup':10, 'num_samples':10, 'progress_bar':True, }#'thinning':1, 'num_chains':ntasks, 'chain_method':'parallel'}
 
 logger.info(f"Arguments used for mcmc:")
 logger.info(f"nuts kwargs: {nuts_kwargs}")
@@ -137,12 +138,15 @@ if hmcecs_kwargs is None:
     outfn = os.path.join(outpath, f'WT_test_nlatent{n_latent}_{comptime}_NUTS.pkl')
 else:
     outfn = os.path.join(outpath, f'WT_test_nlatent{n_latent}_{comptime}_HMCECS.pkl')
-mcmc = run_mcmc(sub_key, data_obs, 
+logger.info(f"MCMC will run and be saved under {outfn}\n")
+mcmc = run_mcmc(hmm_model_fb, 
+                sub_key, data_obs, 
                 model_kwargs={'hidden_dim':n_latent}, 
                 nuts_kwargs=nuts_kwargs, 
                 hmcecs_kwargs=hmcecs_kwargs,
                 mcmc_kwargs=mcmc_kwargs,
-                num_chunks=1,
-                outpath=outfn)
+                num_chunks=1)
 logger.info(mcmc.print_summary())
+with open(outfn, 'wb') as f:
+    pickle.dump(mcmc, f)
 logger.info(f"MCMC object saved under {outfn}\n")

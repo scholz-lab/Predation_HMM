@@ -104,6 +104,7 @@ def hmm_model_fb(data=None, data_dim=6, hidden_dim=3, emission_known=None, subsa
     num_sequences = data.shape[0]
     len_sequences = jnp.sum(data>=0, axis=1)
 
+    @jax.jit
     def survival(seq, y_prev, d_y_prev):
         duration_dist = dist.Poisson(dur_poisson)
         emiss_survival = jnp.clip(1 - duration_dist.cdf(d_y_prev[seq][...,None]), 1e-10, 1) #extend d_y_prev[seq] with one dimension
@@ -149,27 +150,31 @@ def hmm_model_fb(data=None, data_dim=6, hidden_dim=3, emission_known=None, subsa
     def forward_fn(carry, obs):
         t, y_prev, delta_prev, psi_prev, y_dur_prev = carry
         with seq_plate as seq:
-            with handlers.mask(mask=(t<len_sequences[seq])[...,None]):
-                mod_emission = survival(seq, y_prev, y_dur_prev) #modify emissions based on d_obs for each state
-                # prob of being in each state + transition prob to next + prob of observation when in next state
-                # (seq, lat, 1) + (seq, lat, lat) -> (seq, lat, lat) + (seq, 1, lat) -> (seq, lat, lat)
-                logp_t = delta_prev[...,None] + jnp.log(transition_probs[None][seq]) + jnp.log(mod_emission[seq,:,obs][:,None])
-                delta_t = jnp.max(logp_t, axis=1) #max over previous states -> (seq, lat)
-                psi_t = jnp.argmax(logp_t, axis=1) # maximal proable path for each state
-                # remember obs duration
-                same_ys = obs==y_prev
-                same_xs = psi_t==psi_prev
-                add_dstep = jnp.bitwise_and(same_ys[...,None], same_xs)
-                y_dur_t = jnp.where(add_dstep, y_dur_prev+1, 1)
+            #with handlers.mask(mask=(t<len_sequences[seq])[...,None]):
+            mod_emission = survival(seq, y_prev, y_dur_prev) #modify emissions based on d_obs for each state
+            # prob of being in each state + transition prob to next + prob of observation when in next state
+            # (seq, lat, 1) + (seq, lat, lat) -> (seq, lat, lat) + (seq, 1, lat) -> (seq, lat, lat)
+            print(delta_prev[...,None][seq])
+            print(jnp.log(transition_probs[None][seq]))
+            print(mod_emission)
+            print(jnp.log(mod_emission[:,:,obs][:,None]))
+            logp_t = delta_prev[...,None] + jnp.log(transition_probs[None][seq]) + jnp.log(mod_emission[seq,:,obs[seq]][:,None])
+            delta_t = jnp.max(logp_t, axis=1) #max over previous states -> (seq, lat)
+            psi_t = jnp.argmax(logp_t, axis=1) # maximal proable path for each state
+            # remember obs duration
+            same_ys = obs==y_prev
+            same_xs = psi_t==psi_prev
+            add_dstep = jnp.bitwise_and(same_ys[...,None], same_xs)
+            y_dur_t = jnp.where(add_dstep, y_dur_prev+1, 1)
         return (t+1, obs, delta_t, psi_t, y_dur_t), (delta_t, psi_t)
     
     def backward_fn(carry, input):
         t, best_next  = carry
         psi_t, delta_t = input
         with seq_plate as seq:
-            with handlers.mask(mask=(t<len_sequences[seq])[...,None]):
-                best_t = psi_t[seq,best_next]
-                best_delta_t = delta_t[seq,best_t]
+            #with handlers.mask(mask=(t<len_sequences[seq])[...,None]):
+            best_t = psi_t[seq,best_next]
+            best_delta_t = delta_t[seq,best_t]
         return (t-1, best_t), best_delta_t
     
     last, (delta_stack, psi_stack) = scan(forward_fn, (1, data[:,0], delta_0, psi_0, y_dur_0), jnp.swapaxes(data, 0,1)[1:], history=1) 
@@ -292,25 +297,21 @@ class ModelUtils():
         return bic
 
 from numpyro.infer import MCMC, NUTS, HMCECS
-import pickle
-def run_mcmc(rng_key, data_obs, model_kwargs={}, nuts_kwargs={}, hmcecs_kwargs=None, mcmc_kwargs={}, num_chunks=1, outpath='mcmc.pkl'):
-    nuts_kernel = NUTS(hmm_model_fb, **nuts_kwargs)
+
+def run_mcmc(model, rng_key, data_obs, model_kwargs={}, nuts_kwargs={}, hmcecs_kwargs=None, mcmc_kwargs={}, num_chunks=1, outpath='mcmc.pkl'):
+    nuts_kernel = NUTS(model, **nuts_kwargs)
     extra_fields=['potential_energy']
     if hmcecs_kwargs is not None:
         nuts_kernel = HMCECS(nuts_kernel, **hmcecs_kwargs, ) 
         model_kwargs['subsample_size'] = np.ceil(data_obs.shape[0]/hmcecs_kwargs['num_blocks']).astype(int) #10 #
         extra_fields = []
     mcmc = MCMC(nuts_kernel, **mcmc_kwargs)
-
-    for i in range(num_chunks):
+    mcmc.run(rng_key, data_obs, **model_kwargs, extra_fields=extra_fields,)
+    """for i in range(num_chunks):
         if i > 0:
             print(f"Finished chunk {i-1} with {mcmc_kwargs['num_samples']} samples drawn.")
             with open(outpath.replace('.pkl', f'_{(i)}.pkl'), 'wb') as f:
                 pickle.dump(mcmc, f)
-            mcmc.post_warmup_state = mcmc.last_state
             rng_key = mcmc.post_warmup_state.rng_key
-        mcmc.run(rng_key, data_obs, **model_kwargs, extra_fields=extra_fields,)
-    
-    with open(outpath, 'wb') as f:
-        pickle.dump(mcmc, f)
+        mcmc.post_warmup_state = mcmc.last_state"""
     return mcmc
