@@ -97,7 +97,7 @@ logger.info(f"Loaded ethogram and mean duration.")
 # clean data
 data_list = [metric_multi.iloc[::30,c].dropna().replace(-1, np.nan).ffill().bfill().values for c in range(metric_multi.shape[1])]
 
-"""# get durations of bouts and transfrom to without duration
+# get durations of bouts and transfrom to without duration
 uniq_idx = [jnp.where(jnp.diff(data_, append=-2)!=0)[0] for data_ in data_list] #find indexes were change happened
 data_list = [data_list[i][uniq_idx[i]] for i in range(len(uniq_idx))] #use indexes to get corresponding observation
 logger.info(f"Transformed data to data without durations.")#"""
@@ -135,14 +135,14 @@ nuts_kwargs={#'max_tree_depth': 10,
             'init_strategy':init_to_custom(
                 values={
                     'transition_logits':jnp.log(jnp.eye(3)*.9+.1),
-                    'emission_logits':jnp.log(jnp.array([[.4,.4,.05,.05,.05,.05],[.05,.05,.4,.4,.05,.05],[.05,.05,.05,.05,.4,.4]])),
+                    'emission_logits':jnp.log(jnp.array([[.3,.3,.1,.1,.1,.1],[.1,.1,.3,.3,.1,.1],[.1,.1,.1,.1,.3,.3]])),
                     #'dur_lognormal':mu_lognormal(init_dur, init_std)
                     })}
 hmcecs_kwargs=None#{'num_blocks':1}
-mcmc_kwargs={'num_warmup':20000, 'num_samples':10000, 'progress_bar':True, 'thinning':1, 'num_chains':ntasks, 'chain_method':'parallel',}
+mcmc_kwargs={'num_warmup':100000, 'num_samples':10000, 'progress_bar':True, 'thinning':1, 'num_chains':ntasks, 'chain_method':'parallel',}
 model_kwargs={'hidden_dim':n_latent,
                 #'subsample_size':50, 
-                'duration':(mu_lognormal(init_dur, init_std),std_lognormal(init_dur, init_std))#False
+                'duration':False#(mu_lognormal(init_dur, init_std),std_lognormal(init_dur, init_std))#False
                 }
 do_svi = False
 svi_kwargs = {'num_steps':10000, 'init_params':{
