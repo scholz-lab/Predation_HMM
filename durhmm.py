@@ -17,13 +17,13 @@ import jax.numpy as jnp
 from jax.scipy.special import logsumexp
 
 # model 7: working numpyro hmm model with survival emissions depending on durations
-def hmm_model(data=None, data_dim=6, hidden_dim=3, emission_known=None, subsample_size=None): #transition_probs=None, emission_probs=None, dur_poisson=None
-    num_sequences = data.shape[0]
-    len_sequences = jnp.sum(data>=0, axis=1)
+def hmm_model(data=None, data_dim=6, hidden_dim=3, emission_known=None, duration=None, subsample_size=None, sample_shape=(1,100)): #transition_probs=None, emission_probs=None, dur_lognormal=None
+    num_sequences = data.shape[0] if data is not None else sample_shape[0]
+    len_sequences = jnp.sum(data>=0, axis=1) if data is not None else sample_shape[1]
 
     @jax.jit
     def survival(seq, x, y_prev, d_y_prev):
-        duration_dist = dist.Poisson(dur_poisson)
+        duration_dist = dist.LogNormal(loc=mean_lognormal,scale=std_lognormal)
         
         emiss_survival = jnp.clip(1 - duration_dist.cdf(d_y_prev[seq][...,None]), 1e-10, 1) #extend d_y_prev[seq] with one dimension
 
@@ -48,7 +48,10 @@ def hmm_model(data=None, data_dim=6, hidden_dim=3, emission_known=None, subsampl
                                     infer={'enumerate':'parallel'},
                                     )
                 
-                mod_emission = survival(seq, x, y_prev, d_y_prev)
+                if duration != False:
+                    mod_emission = survival(seq, x, y_prev, d_y_prev)
+                else:
+                    mod_emission = emission_probs[None][seq]
                 
                 with obs_plate as o:
                     y_probs = Vindex(mod_emission)[seq, x, :]
@@ -79,8 +82,13 @@ def hmm_model(data=None, data_dim=6, hidden_dim=3, emission_known=None, subsampl
         emission_probs = numpyro.deterministic("emission", emission_known)
     #emission_probs = cond(emission_known is None, sample_emission, set_emission, None)
 
-    with duration_plate:
-        dur_poisson = numpyro.sample('dur_poisson', dist.Normal(7, 5))
+    if duration != False:
+        if duration is None:
+            with duration_plate:
+                mean_lognormal = numpyro.sample('dur_lognormal', dist.Normal(7, 5))
+                std_lognormal = 1.0
+        else:
+            mean_lognormal, std_lognormal = duration
     ###
 
     with seq_plate as seq:
@@ -100,13 +108,14 @@ def hmm_model(data=None, data_dim=6, hidden_dim=3, emission_known=None, subsampl
                          jnp.swapaxes(data, 0,1)[1:], history=1)
     
 # model 8 working hmm model with forward-backward algorithm, survival emissions depending on durations different across states
-def hmm_model_fb(data=None, data_dim=6, hidden_dim=3, emission_known=None, subsample_size=None): #transition_probs=None, emission_probs=None, dur_poisson=None
+def hmm_model_fb(data=None, data_dim=6, hidden_dim=3, emission_known=None, duration=None, subsample_size=None): #transition_probs=None, emission_probs=None, dur_lognormal=None
     num_sequences = data.shape[0]
     len_sequences = jnp.sum(data>=0, axis=1)
 
     @jax.jit
+    @jax.jit
     def survival(seq, y_prev, d_y_prev):
-        duration_dist = dist.Poisson(dur_poisson)
+        duration_dist = dist.LogNormal(loc=mean_lognormal,scale=std_lognormal)
         emiss_survival = jnp.clip(1 - duration_dist.cdf(d_y_prev[seq][...,None]), 1e-10, 1) #extend d_y_prev[seq] with one dimension
         
         y_prev_bool = jnp.arange(data_dim) == y_prev[seq][...,None] #seq, beh
@@ -133,9 +142,14 @@ def hmm_model_fb(data=None, data_dim=6, hidden_dim=3, emission_known=None, subsa
     transition_probs = numpyro.deterministic("transition", jax.nn.softmax(transition_logits, axis=-1)) #lat, lat
     emission_probs =  numpyro.deterministic("emission", jax.nn.softmax(emission_logits, axis=-1)) #lat, obs
     
-    with numpyro.plate("duration_latent", hidden_dim, dim=-2):
-        with duration_plate:
-            dur_poisson = numpyro.sample('dur_poisson', dist.Normal(7, 5)) #obs ##lat, obs
+    if duration != False:
+        if duration is None:
+            with numpyro.plate("duration_latent", hidden_dim, dim=-2):
+                with duration_plate:
+                    mean_lognormal = numpyro.sample('dur_lognormal', dist.Normal(1.5, 1)) #obs ##lat, obs
+                    std_lognormal = 1.0
+        else:
+            mean_lognormal, std_lognormal = duration
 
     # timepoint 0: 
     # delta_0 - probability of latent given observations and initial probability
@@ -150,22 +164,21 @@ def hmm_model_fb(data=None, data_dim=6, hidden_dim=3, emission_known=None, subsa
     def forward_fn(carry, obs):
         t, y_prev, delta_prev, psi_prev, y_dur_prev = carry
         with seq_plate as seq:
-            #with handlers.mask(mask=(t<len_sequences[seq])[...,None]):
-            mod_emission = survival(seq, y_prev, y_dur_prev) #modify emissions based on d_obs for each state
-            # prob of being in each state + transition prob to next + prob of observation when in next state
-            # (seq, lat, 1) + (seq, lat, lat) -> (seq, lat, lat) + (seq, 1, lat) -> (seq, lat, lat)
-            print(delta_prev[...,None][seq])
-            print(jnp.log(transition_probs[None][seq]))
-            print(mod_emission)
-            print(jnp.log(mod_emission[:,:,obs][:,None]))
-            logp_t = delta_prev[...,None] + jnp.log(transition_probs[None][seq]) + jnp.log(mod_emission[seq,:,obs[seq]][:,None])
-            delta_t = jnp.max(logp_t, axis=1) #max over previous states -> (seq, lat)
-            psi_t = jnp.argmax(logp_t, axis=1) # maximal proable path for each state
-            # remember obs duration
-            same_ys = obs==y_prev
-            same_xs = psi_t==psi_prev
-            add_dstep = jnp.bitwise_and(same_ys[...,None], same_xs)
-            y_dur_t = jnp.where(add_dstep, y_dur_prev+1, 1)
+            with handlers.mask(mask=(t<len_sequences[seq])[...,None]):
+                if duration != False:
+                    mod_emission = survival(seq, y_prev, y_dur_prev) #modify emissions based on d_obs for each state
+                else:
+                    mod_emission = emission_probs[None][seq]
+                # prob of being in each state + transition prob to next + prob of observation when in next state
+                # (seq, lat, 1) + (seq, lat, lat) -> (seq, lat, lat) + (seq, 1, lat) -> (seq, lat, lat)
+                logp_t = delta_prev[...,None] + jnp.log(transition_probs[None][seq]) + jnp.log(mod_emission[seq,:,obs[seq]][:,None])
+                delta_t = jnp.max(logp_t, axis=1) #max over previous states -> (seq, lat)
+                psi_t = jnp.argmax(logp_t, axis=1) # maximal proable path for each state
+                # remember obs duration
+                same_ys = obs[seq]==y_prev[seq]
+                same_xs = psi_t==psi_prev
+                add_dstep = jnp.bitwise_and(same_ys[...,None], same_xs)
+                y_dur_t = jnp.where(add_dstep, y_dur_prev+1, 1)
         return (t+1, obs, delta_t, psi_t, y_dur_t), (delta_t, psi_t)
     
     def backward_fn(carry, input):
@@ -179,7 +192,7 @@ def hmm_model_fb(data=None, data_dim=6, hidden_dim=3, emission_known=None, subsa
     
     last, (delta_stack, psi_stack) = scan(forward_fn, (1, data[:,0], delta_0, psi_0, y_dur_0), jnp.swapaxes(data, 0,1)[1:], history=1) 
     last_bw, best_delta = scan(backward_fn, (data.shape[1]-1, jnp.argmax(delta_stack[-1], axis=-1)), (psi_stack[:-1], delta_stack[:-1]), history=1, reverse=True)
-    numpyro.factor('log2', jax.nn.logsumexp(best_delta, axis=0))
+    numpyro.factor('log', jax.nn.logsumexp(best_delta, axis=0))
 
 # custom initailisation strategy, that defaults to init_to_median if values are not provided
 def init_to_custom(site=None, values={}, init_strategy_rest=init_to_median, **strategy_kwargs):
@@ -215,7 +228,7 @@ def viterbi(obs, transitons_prob, emissions_prob, dur_param, initial_prob=None):
     a = jnp.log(transitons_prob)
     b = jnp.log(emissions_prob)
     pi = jnp.log(initial_prob) if initial_prob is not None else jnp.log(jnp.ones(a.shape[0])/a.shape[0])
-    d_dist = dist.Poisson(dur_param)
+    d_dist = dist.LogNormal(dur_param)
     o_states = jnp.arange(b.shape[1])
 
     # timepoint 0: 
@@ -296,22 +309,56 @@ class ModelUtils():
         bic = -2 * self.log_lk + n_freeparams * jnp.log(n_obs)
         return bic
 
-from numpyro.infer import MCMC, NUTS, HMCECS
-
-def run_mcmc(model, rng_key, data_obs, model_kwargs={}, nuts_kwargs={}, hmcecs_kwargs=None, mcmc_kwargs={}, num_chunks=1, outpath='mcmc.pkl'):
-    nuts_kernel = NUTS(model, **nuts_kwargs)
+from numpyro.infer import MCMC, NUTS, HMCECS, BarkerMH, HMC
+from numpyro.handlers import reparam
+from numpyro.infer.reparam import LocScaleReparam
+import pickle
+def run_mcmc(rng_key, data_obs, model_kwargs={}, nuts_kwargs={}, hmcecs_kwargs=None, mcmc_kwargs={}, num_chunks=1, outpath='mcmc.pkl'):
+    """reparam_model = reparam(hmm_model_fb, config={"transition_logits": LocScaleReparam(0),
+                                                  "emission_logits": LocScaleReparam(0),})"""
+    if nuts_kwargs.pop('thisIsBarkerMH',False):
+        nuts_kernel = BarkerMH(hmm_model_fb, **nuts_kwargs)
+    elif nuts_kwargs.pop('thisIsHMC',False):
+        nuts_kernel = HMC(hmm_model_fb, **nuts_kwargs)
+    else:
+        nuts_kernel = NUTS(hmm_model_fb, **nuts_kwargs)
     extra_fields=['potential_energy']
     if hmcecs_kwargs is not None:
         nuts_kernel = HMCECS(nuts_kernel, **hmcecs_kwargs, ) 
-        model_kwargs['subsample_size'] = np.ceil(data_obs.shape[0]/hmcecs_kwargs['num_blocks']).astype(int) #10 #
+        #model_kwargs['subsample_size'] = np.ceil(data_obs.shape[0]/hmcecs_kwargs['num_blocks']).astype(int) #10 #
         extra_fields = []
+    else:
+        model_kwargs.pop('subsample_size',None)
     mcmc = MCMC(nuts_kernel, **mcmc_kwargs)
     mcmc.run(rng_key, data_obs, **model_kwargs, extra_fields=extra_fields,)
-    """for i in range(num_chunks):
+    for i in range(num_chunks):
         if i > 0:
             print(f"Finished chunk {i-1} with {mcmc_kwargs['num_samples']} samples drawn.")
             with open(outpath.replace('.pkl', f'_{(i)}.pkl'), 'wb') as f:
                 pickle.dump(mcmc, f)
             rng_key = mcmc.post_warmup_state.rng_key
-        mcmc.post_warmup_state = mcmc.last_state"""
+        warmup_key, rng_key = random.split(rng_key)
+        mcmc.warmup(warmup_key, data_obs, **model_kwargs, extra_fields=extra_fields, collect_warmup=True)
+        with open(outpath.replace('.pkl','_warmup.pkl'), 'wb') as f:
+            pickle.dump(mcmc, f)
+        mcmc.run(rng_key, data_obs, **model_kwargs, extra_fields=extra_fields,)
+    
+    with open(outpath, 'wb') as f:
+        pickle.dump(mcmc, f)
     return mcmc
+
+
+from numpyro.infer import Predictive, SVI, Trace_ELBO
+def run_svi(model, guide, rng_key, data_obs, svi_kwargs={}, model_kwargs={}, outpath='svi.pkl'):
+    num_steps = svi_kwargs.pop('num_steps',1000)
+
+    optimizer = numpyro.optim.Adam(step_size=0.0005)
+    svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
+    svi_result = svi.run(rng_key, num_steps, data_obs, **svi_kwargs, **model_kwargs)
+    params = svi_result.params
+    
+    with open(outpath, 'wb') as f:
+        pickle.dump(svi_result, f)
+    return params
+
+    
