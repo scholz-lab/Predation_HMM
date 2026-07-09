@@ -3,11 +3,11 @@ import sys
 
 if 'SLURM_GPUS_ON_NODE' in os.environ:
     ntasks = eval(os.environ['SLURM_GPUS_ON_NODE'])
-elif 'SLURM_STEP_TASKS_PER_NODE' in os.environ:
+elif 'SLURM_CPUS_PER_TASK' in os.environ:
     ntasks = eval(os.environ['SLURM_CPUS_PER_TASK'])
 else:
     ntasks = 1
-#os.environ['XLA_FLAGS'] = f'--xla_force_host_platform_device_count={ntasks}'
+os.environ['XLA_FLAGS'] = f'--xla_force_host_platform_device_count={ntasks}'
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -15,9 +15,11 @@ import pickle
 import time
 import argparse
 import logging
+import json
 
 import numpyro
 import numpyro.distributions as dist
+from numpyro.infer.initialization import init_to_uniform, init_to_mean, init_to_feasible
 
 import jax
 import jax.numpy as jnp
@@ -36,13 +38,26 @@ date = time.strftime("%d/%m/%y d/m/y")
 timestr = time.strftime("%H:%M:%S: h:m:s")
 comptime = int(time.time())
 
-### Arguments
+### Arguments 
+#standard
 parser = argparse.ArgumentParser(description="Argument Parser", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 parser.add_argument("-s", "--states", default=3, type=int, help="number of hidden states as list")
 parser.add_argument("-l", "--logfile", default=f'durHMM_WTboth_{comptime}.log', type=str, help="path to logfile")
 parser.add_argument("-i", "--inpath", default='', type=str, help="inpath to data") #local: 'Z:/Data/erenboeger_2024'; slurm: '/gpfs/soma_fs/nif/nif9201.bak/Leo/analysis/ErenBoeger2024_20250508'
 parser.add_argument("-o", "--outpath", default='', type=str, help="outpath") #local: "C:/Users/boeger/data/LB015_HMM" ; slurm: '/gpfs/soma_fs/scratch/src/boeger/LB015'
 parser.add_argument("-p", "--pattern", default=[], type=str, nargs='+', help="str for experiments to include") #['Exp1_WT_larvae', 'Exp1_WT_OP50']
+parser.add_argument("-j", "--jobid", default='00000000', type=str, help="jobid")
+parser.add_argument("-rk", "--randomkey", default=-1, type=int, help="random key")
+# tryout
+parser.add_argument("-e", "--emission_init", default='structured', type=str, help="emission init: structured or like_result") #local: "C:/Users/boeger/data/LB015_HMM" ; slurm: '/gpfs/soma_fs/scratch/src/boeger/LB015'
+parser.add_argument("-a", "--acc_prob", default=.8, type=float, help="acceptance_probability")
+parser.add_argument("-d", "--densemass", default=True, type=bool, help="dense mass")
+parser.add_argument("-k", "--kernel", default='barkermh', type=str, help="which kernel: barkermh, nuts, hmcecs+nuts")
+parser.add_argument("-nw", "--num_warmup", default=20000, type=int, help="num_warmup")
+parser.add_argument("-ns", "--num_samples", default=20000, type=int, help="num_samples")
+parser.add_argument("-is", "--init_strategy", default='init_to_uniform', type=str, help="init_strategy")
+parser.add_argument("-ik", "--init_kwargs", default='{}', type=str, help="kwargs for init_strategy")
+
 
 ### Setup
 args = vars(parser.parse_args())
@@ -51,6 +66,18 @@ logfile = args['logfile']
 inpath = args['inpath']
 outpath = args['outpath']
 include = args['pattern']
+jobid = args['jobid']
+randomkey = args['randomkey'] if args['randomkey']>=0 else jobid
+
+which_kernel = args['kernel']
+how_emission_init = args['emission_init']
+acp = args['acc_prob']
+dm = args['densemass']
+num_warmup = args['num_warmup']
+num_samples = args['num_samples']
+init_strategy_rest = args['init_strategy']
+strategy_kwargs = json.loads(args['init_kwargs'])
+
 n_behav = 6 # will not change
 
 ### Configure logging to point to stdout
@@ -61,7 +88,11 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(logfile)
-logger.info(f'Script run at {date} {timestr}, comptime used as random key: {comptime}')
+logger.info(f'Script run at {date} {timestr}, random key: {randomkey}')
+
+if not os.path.exists(outpath):
+    os.makedirs(outpath)
+logger.info(f'Outpath under {outpath}')
 
 # Automatically detects Slurm environment variables
 #jax.distributed.initialize()
@@ -69,7 +100,6 @@ logger.info(f'Script run at {date} {timestr}, comptime used as random key: {comp
 if 'SLURM_JOB_PARTITION' in os.environ and 'CPU' in os.environ['SLURM_JOB_PARTITION']:
     jax.config.update("jax_platforms", 'cpu')
 
-assert ntasks == jax.device_count()
 logger.info(f"Global devices ({ntasks}): {jax.devices()}")
 logger.info(f"Total processes: {jax.process_count()}")
 logger.info(f"Process index: {jax.process_index()}")
@@ -111,54 +141,54 @@ for i,d in enumerate(data_list):
 data_obs = jax.random.permutation(random.PRNGKey(0), data_obs)
 logger.info(f"Converted data to jax array and shuffled.")
 
-### Sharding data
-"""logger.info(f"Sharding data")
-sharding = PositionalSharding(mesh_utils.create_device_mesh((ntasks,)))
-data_obs = jnp.pad(data_obs, pad_width=(0,data_obs.shape[0]%2), mode='constant', constant_values=-1)
-data_obs = jax.device_put(data_obs, sharding.reshape(ntasks, 1))"""
-"""# put complete dataset on all devices
-# redundant if on cpu and not used for sharding subsets of data
-local_devices = jax.local_devices() # local GPUs
-mesh = Mesh(local_devices, axis_names=('data',)) 
-sharding = NamedSharding(mesh, P()) 
-data_obs = jax.device_put(data_obs, sharding)"""
-
-### Arguments for NUTS, HMCECS, MCMC and model
+# functions to init or inject duration for lognormal
 mu_lognormal = lambda m,s: jnp.log(m**2/jnp.sqrt(m**2 + s**2))
 std_lognormal = lambda m,s: jnp.sqrt(jnp.log(1 + m**2/s**2))
-nuts_kwargs={#'max_tree_depth': 10,  
-            'target_accept_prob': .8,
-            'thisIsBarkerMH':True,
-            #'thisIsHMC':True,
-            #'step_size':.5,
-            'dense_mass':True,
-            'init_strategy':init_to_custom(
-                values={
-                    'transition_logits':jnp.log(jnp.eye(3)*.9+.1),
-                    'emission_logits':jnp.log(jnp.array([[.3,.3,.1,.1,.1,.1],[.1,.1,.3,.3,.1,.1],[.1,.1,.1,.1,.3,.3]])),
-                    #'dur_lognormal':mu_lognormal(init_dur, init_std)
-                    })}
-hmcecs_kwargs=None#{'num_blocks':1}
-mcmc_kwargs={'num_warmup':100000, 'num_samples':10000, 'progress_bar':True, 'thinning':1, 'num_chains':ntasks, 'chain_method':'parallel',}
+
+### inits to try
+emission_init = {'like_result':jnp.log(jnp.array([[.31,.3,.3,.03,.03,.03],[.03,.03,.03,.31,.3,.3],[.03,.03,.31,.03,.3,.3]])),
+                 'structured': jnp.log(jnp.array([[.3,.3,.1,.1,.1,.1],[.1,.1,.3,.3,.1,.1],[.1,.1,.1,.1,.3,.3]])),
+                 'not_init':None}
+init_values={'transition_logits':jnp.log(jnp.eye(3)*.9+.1),
+             'emission_logits':emission_init[how_emission_init],
+             #'dur_lognormal':mu_lognormal(init_dur, init_std) #init duration
+             }
+pop_init = [k for k,v in init_values.items() if v=='None' or v is None]
+[init_values.pop(k,None) for k in pop_init]
+### Arguments for NUTS, HMCECS, MCMC and model
+#init_strategy_rest='init_to_uniform'
+#strategy_kwargs = {'radius':.5}
+kernel_kwargs={'max_tree_depth': 10 if 'nuts' in which_kernel else None,
+            'target_accept_prob': acp,
+            'dense_mass':dm,
+            'adapt_mass_matrix':True,
+            'thisIsBarkerMH':True if which_kernel=='barkermh' else False,
+            #'init_strategy':init_to_custom(values=init_values)
+            'init_strategy':init_to_custom(values=init_values, init_strategy_rest=init_strategy_rest, **strategy_kwargs)
+            }
+pop_nuts = [k for k,v in kernel_kwargs.items() if v=='None' or v is None]
+[kernel_kwargs.pop(k,None) for k in pop_nuts]                
+
+hmcecs_kwargs={'num_blocks':1} if which_kernel=='hmcecs+nuts' else None
+mcmc_kwargs={'num_warmup':num_warmup, 
+             'num_samples':num_samples, 
+             'progress_bar':True, 
+             'thinning':1, 
+             'num_chains':ntasks, 
+             'chain_method':'parallel',}
+
 model_kwargs={'hidden_dim':n_latent,
-                #'subsample_size':50, 
-                'duration':False#(mu_lognormal(init_dur, init_std),std_lognormal(init_dur, init_std))#False
-                }
-do_svi = False
-svi_kwargs = {'num_steps':10000, 'init_params':{
-                    'transition_logits':jnp.log(jnp.eye(3)*.9+.1),
-                    'emission_logits':jnp.log(jnp.array([[.75,.05,.05,.05,.05,.05],[.05,.05,.75,.05,.05,.05],[.05,.05,.05,.05,.75,.05]])),
-                    #'dur_lognormal':mu_lognormal(init_dur, init_std)
-                    }}
-if not do_svi:
-    logger.info(f"Arguments used for mcmc:")
-    logger.info(f"nuts kwargs: {nuts_kwargs}")
-    if hmcecs_kwargs is not None:
-        logger.info(f"hmcecs kwargs: {hmcecs_kwargs}")
-    logger.info(f"mcmc kwargs: {mcmc_kwargs}")
-else:
-    logger.info(f"Arguments used for SVI:")
-    logger.info(f"svi kwargs: {svi_kwargs}")
+              'subsample_size':50 if which_kernel=='hmcecs+nuts' else None, 
+              'duration':False#(mu_lognormal(init_dur, init_std),std_lognormal(init_dur, init_std))#False ### inject duration
+              }
+pop_model = [k for k,v in model_kwargs.items() if v=='None' or v is None]
+[model_kwargs.pop(k,None) for k in pop_model]
+
+logger.info(f"Arguments used for mcmc:")
+logger.info(f"nuts kwargs: {kernel_kwargs}")
+if hmcecs_kwargs is not None:
+    logger.info(f"hmcecs kwargs: {hmcecs_kwargs}")
+logger.info(f"mcmc kwargs: {mcmc_kwargs}")
 logger.info(f"model kwargs: {model_kwargs}")
 
 ### Check structure
@@ -168,45 +198,29 @@ with numpyro.handlers.seed(rng_seed=0):
 logger.info(numpyro.util.format_shapes(trace))
 
 ### Prepare running
-rng_key = random.PRNGKey(comptime)
-if not do_svi:
-    logger.info(f"Running mcmc for {n_behav} observables and {n_latent} with random key {rng_key}")
+rng_key = random.PRNGKey(randomkey)
+logger.info(f"Running mcmc for {n_behav} observables and {n_latent} with random key {rng_key}")
 
-    rng_key, sub_key = random.split(rng_key)
-    if hmcecs_kwargs is None:
-        outfn = os.path.join(outpath, f'WT_test_nlatent{n_latent}_{comptime}_NUTS.pkl')
-    else:
-        outfn = os.path.join(outpath, f'WT_test_nlatent{n_latent}_{comptime}_HMCECS.pkl')
-else:
-    logger.info(f"Running SVI for {n_behav} observables and {n_latent} with random key {rng_key}")
-    rng_key, sub_key = random.split(rng_key)
-    outfn = os.path.join(outpath, f'WT_test_nlatent{n_latent}_{comptime}_SVI.pkl')
+rng_key, sub_key = random.split(rng_key)
+outfn = os.path.join(outpath, f'WT_test_nlatent{n_latent}_{jobid}_{comptime}_{which_kernel}.pkl')
 
 ### RUN
-if not do_svi:
-    mcmc = run_mcmc(sub_key, data_obs,
-                    model_kwargs=model_kwargs,
-                    nuts_kwargs=nuts_kwargs, 
-                    hmcecs_kwargs=hmcecs_kwargs,
-                    mcmc_kwargs=mcmc_kwargs,
-                    num_chunks=1,
-                    outpath=outfn)
-    logger.info(mcmc.print_summary())
-    logger.info(f"MCMC object saved under {outfn}\n")
-else:
-    from numpyro.infer.autoguide import AutoNormal
-    guide = AutoNormal(hmm_model_fb)
+mcmc = run_mcmc(sub_key, data_obs,
+                model_kwargs=model_kwargs,
+                kernel_kwargs=kernel_kwargs, 
+                hmcecs_kwargs=hmcecs_kwargs,
+                mcmc_kwargs=mcmc_kwargs,
+                num_chunks=1,
+                outpath=outfn)
+logger.info(mcmc.print_summary())
 
-    logger.info(f"Checking guide structure")
-    with numpyro.handlers.seed(rng_seed=0):
-        trace = numpyro.handlers.trace(guide).get_trace(data_obs, **model_kwargs)
-    logger.info(numpyro.util.format_shapes(trace))
+posterior_samples = mcmc.get_samples(group_by_chain=True)
+for key in posterior_samples:
+    low_std = jnp.std(posterior_samples[key],axis=1) <= 1e-5
+    affect_chain = jnp.where(jnp.any(low_std.reshape(ntasks,-1), axis=1))[0]
+    if jnp.any(low_std):
+        logger.info(f'UserWarning: {key} posterior samples appears to have a single value or no finite values in chain {affect_chain}')
 
-    params = run_svi(hmm_model_fb, guide,
-                    sub_key, data_obs, 
-                    svi_kwargs=svi_kwargs,
-                    model_kwargs=model_kwargs,
-                    outpath=outfn)
-    logger.info(params)
-    logger.info(f"svi params object saved under {outfn}\n")
+logger.info(f"MCMC object saved under {outfn}\n")
+
                     

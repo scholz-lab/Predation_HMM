@@ -1,14 +1,16 @@
 import numpy as np
+import os
 import pandas as pd
 import matplotlib.pyplot as plt
 from scipy import stats
+import json
 
 import numpyro
 import numpyro.distributions as dist
 from numpyro import handlers
 from numpyro.ops.indexing import Vindex
 from numpyro.contrib.control_flow import scan
-from numpyro.infer.initialization import init_to_sample, init_to_value, init_to_median
+from numpyro.infer.initialization import init_to_value, init_to_feasible,  init_to_mean, init_to_median, init_to_sample, init_to_uniform
 from functools import partial
 
 import jax
@@ -108,14 +110,18 @@ def hmm_model(data=None, data_dim=6, hidden_dim=3, emission_known=None, duration
                          jnp.swapaxes(data, 0,1)[1:], history=1)
     
 # model 8 working hmm model with forward-backward algorithm, survival emissions depending on durations different across states
-def hmm_model_fb(data=None, data_dim=6, hidden_dim=3, emission_known=None, duration=None, subsample_size=None): #transition_probs=None, emission_probs=None, dur_lognormal=None
+def hmm_model_fb(data=None, data_dim=6, hidden_dim=3, transition_probs=None, emission_probs=None, duration=None, dur_dist='lognormal', dur_scale=False, subsample_size=None): #dur_lognormal=None
     num_sequences = data.shape[0]
     len_sequences = jnp.sum(data>=0, axis=1)
-
-    @jax.jit
+    dur_dist_dict = {   'lognormal':dist.LogNormal,
+                        'exponential': dist.Exponential,
+                        'weibull': dist.Weibull,
+                        'levy':dist.Levy,
+                        }
     @jax.jit
     def survival(seq, y_prev, d_y_prev):
-        duration_dist = dist.LogNormal(loc=mean_lognormal,scale=std_lognormal)
+        duration_dist = dur_dist_dict[dur_dist](**dur_param)
+        #duration_dist = dist.Exponential(rate=mean_lognormal)
         emiss_survival = jnp.clip(1 - duration_dist.cdf(d_y_prev[seq][...,None]), 1e-10, 1) #extend d_y_prev[seq] with one dimension
         
         y_prev_bool = jnp.arange(data_dim) == y_prev[seq][...,None] #seq, beh
@@ -131,25 +137,43 @@ def hmm_model_fb(data=None, data_dim=6, hidden_dim=3, emission_known=None, durat
         return modified_emission
 
     ### plates
-    duration_plate = numpyro.plate("duration_obs", data_dim, dim=-1) #obs
     seq_plate = numpyro.plate("sequence", num_sequences, subsample_size=subsample_size, dim=-2) #seq
     latent_plate = numpyro.plate("latent", hidden_dim, dim=-1) #lat
-
+    duration_plate = numpyro.plate_stack("duration", (hidden_dim, data_dim), rightmost_dim=-1)
+        
     ### define variables
-    with latent_plate:
-        transition_logits = numpyro.sample("transition_logits", dist.Normal(jnp.zeros(hidden_dim), 1).to_event(1))
-        emission_logits = numpyro.sample("emission_logits", dist.Normal(jnp.zeros(data_dim), 1).to_event(1))
-    transition_probs = numpyro.deterministic("transition", jax.nn.softmax(transition_logits, axis=-1)) #lat, lat
-    emission_probs =  numpyro.deterministic("emission", jax.nn.softmax(emission_logits, axis=-1)) #lat, obs
+    if transition_probs is None:
+        with latent_plate:
+            transition_logits = numpyro.sample("transition_logits", dist.Normal(jnp.zeros(hidden_dim), 1).to_event(1))
+        transition_probs = numpyro.deterministic("transition", jax.nn.softmax(transition_logits, axis=-1)) #lat, lat
+        numpyro.factor("trans_constraint", jnp.where((transition_probs).diagonal() > .95,
+                                                     0.0, -jnp.inf))
+    if emission_probs is None:
+        with latent_plate:
+            emission_logits = numpyro.sample("emission_logits", dist.Normal(jnp.zeros(data_dim), .7).to_event(1))
+        emission_probs =  numpyro.deterministic("emission", jax.nn.softmax(emission_logits, axis=-1)) #lat, obs
     
-    if duration != False:
-        if duration is None:
-            with numpyro.plate("duration_latent", hidden_dim, dim=-2):
-                with duration_plate:
-                    mean_lognormal = numpyro.sample('dur_lognormal', dist.Normal(1.5, 1)) #obs ##lat, obs
-                    std_lognormal = 1.0
+    if duration != 'exclude':
+        if not isinstance(duration,dict):
+            with duration_plate:
+                #mean_lognormal = numpyro.sample('dur_lognormal', dist.Normal(10, 1)) #obs ##lat, obs
+                if dur_dist=='lognormal':
+                    mean_lognormal = numpyro.sample('loc_lognormal', dist.Normal(1.5, 1))
+                    std_lognormal = numpyro.sample('scale_stdlognormal', dist.Normal(1.0, 1)) if dur_scale else 1.0
+                    dur_param = {'loc': mean_lognormal, 'scale':std_lognormal}
+                elif dur_dist=='exponential':
+                    rate_exponential = numpyro.sample('rate_exponential', dist.Normal(1/7, 1))
+                    dur_param = {'rate': rate_exponential}
+                elif dur_dist=='weibull':
+                    conc_weibull = numpyro.sample('conc_weibull', dist.Normal(7, 1))
+                    scale_weibull = numpyro.sample('scale_weibull', dist.Normal(2, 1))
+                    dur_param = {'concentration':conc_weibull/scale_weibull, 'scale':scale_weibull}
+                elif dur_dist=='levy':
+                    loc_levy = numpyro.sample('loc_levy', dist.Normal(7, 1))
+                    scale_levy = numpyro.sample('scale_levy', dist.Normal(2, 1))
+                    dur_param = {'loc': loc_levy, 'scale':scale_levy}
         else:
-            mean_lognormal, std_lognormal = duration
+            dur_param = duration
 
     # timepoint 0: 
     # delta_0 - probability of latent given observations and initial probability
@@ -165,7 +189,7 @@ def hmm_model_fb(data=None, data_dim=6, hidden_dim=3, emission_known=None, durat
         t, y_prev, delta_prev, psi_prev, y_dur_prev = carry
         with seq_plate as seq:
             with handlers.mask(mask=(t<len_sequences[seq])[...,None]):
-                if duration != False:
+                if duration != 'exclude':
                     mod_emission = survival(seq, y_prev, y_dur_prev) #modify emissions based on d_obs for each state
                 else:
                     mod_emission = emission_probs[None][seq]
@@ -185,29 +209,433 @@ def hmm_model_fb(data=None, data_dim=6, hidden_dim=3, emission_known=None, durat
         t, best_next  = carry
         psi_t, delta_t = input
         with seq_plate as seq:
-            #with handlers.mask(mask=(t<len_sequences[seq])[...,None]):
-            best_t = psi_t[seq,best_next]
-            best_delta_t = delta_t[seq,best_t]
+            with handlers.mask(mask=(t<len_sequences[seq])[...,None]):
+                best_t = psi_t[seq,best_next]
+                best_delta_t = delta_t[seq,best_t]
         return (t-1, best_t), best_delta_t
     
     last, (delta_stack, psi_stack) = scan(forward_fn, (1, data[:,0], delta_0, psi_0, y_dur_0), jnp.swapaxes(data, 0,1)[1:], history=1) 
     last_bw, best_delta = scan(backward_fn, (data.shape[1]-1, jnp.argmax(delta_stack[-1], axis=-1)), (psi_stack[:-1], delta_stack[:-1]), history=1, reverse=True)
-    numpyro.factor('log', jax.nn.logsumexp(best_delta, axis=0))
+    with seq_plate as seq:
+        #best_delta_norm = jax.nn.logsumexp(best_delta, axis=0)[seq]-np.log(len_sequences[seq])
+        best_delta_norm = jnp.log(jnp.sum(jnp.exp(best_delta[seq])/len_sequences[seq], axis=0))
+        
+    numpyro.deterministic('log_rec', best_delta_norm)
+    numpyro.factor('log', best_delta_norm)
+
+# model 8 working hmm model with forward-backward algorithm, survival emissions depending on durations different across states
+def hmm_model_hazard_old(data=None, data_dim=6, hidden_dim=3, transition_probs=None, emission_probs=None, duration=None, dur_dist='lognormal', dur_scale=True, subsample_size=None, eye_constraint=None): #dur_lognormal=None
+    num_sequences = data.shape[0]
+    len_sequences = jnp.sum(data>=0, axis=1)
+    dur_dist_dict = {   'lognormal':dist.LogNormal,
+                        'exponential': dist.Exponential,
+                        'weibull': dist.Weibull,
+                        'levy':dist.Levy,
+                        }
+    @jax.jit
+    def survival(seq, y_prev, d_y_prev):
+        if dur_dist=='weibull':
+            conc, scale = dur_param['concentration'], dur_param['scale']
+            hazard_func = lambda x: (scale**(-conc))*conc*x**(conc-1)
+            hazard = jnp.clip(jnp.nan_to_num(hazard_func(d_y_prev[seq][...,None]), nan=0.0), 1e-5, 1-1e-5)
+        else:
+            duration_dist = dur_dist_dict[dur_dist](**dur_param)
+            probdens = jnp.clip(jnp.exp(duration_dist.log_prob(d_y_prev[seq][...,None])), 1e-10, 1)
+            survival = jnp.clip(1 - duration_dist.cdf(d_y_prev[seq][...,None]), 1e-10, 1)
+            hazard =  jnp.clip(jnp.nan_to_num(probdens / survival, nan=0.0), 0.01, 0.99)
+                
+        y_prev_bool = jnp.arange(data_dim) == y_prev[seq][...,None] #seq, beh
+        non_y_sum = jnp.sum(jnp.where(~y_prev_bool[:,None], emission_probs, jnp.zeros_like(emission_probs)), axis=-1) # insert dimension in y_prev_bool
+        non_y_sum = jnp.clip(non_y_sum, 1e-10, 1)
+        normalization = hazard / non_y_sum[...,None]
+        remainder = emission_probs*normalization
+        
+        modified_emission = jnp.where(y_prev_bool[:,None],                                               
+                                        1-hazard, #set survival emission
+                                        remainder,      #set remainder emission
+                                        )
+        return modified_emission
+
+    ### plates
+    seq_plate = numpyro.plate("sequence", num_sequences, subsample_size=subsample_size, dim=-2) #seq
+    latent_plate = numpyro.plate("latent", hidden_dim, dim=-1) #lat
+    duration_plate = numpyro.plate_stack("duration", (hidden_dim, data_dim), rightmost_dim=-1)
+
+    ### define variables
+    if transition_probs is None:
+        with latent_plate:
+            transition_logits = numpyro.sample("transition_logits", dist.Normal(jnp.zeros(hidden_dim), 1).to_event(1))
+            #transition_logits = numpyro.sample("transition_logits", dist.Beta(jnp.ones(hidden_dim)*50, jnp.ones(hidden_dim)*50).to_event(1))
+        transition_probs = numpyro.deterministic("transition", jax.nn.softmax(transition_logits, axis=-1)) #lat, lat
+        if eye_constraint is not None:
+            numpyro.factor("trans_constraint", jnp.where((transition_probs).diagonal() > eye_constraint, 
+                                                     0.0, -jnp.inf))
+    if emission_probs is None:
+        with latent_plate:
+            emission_logits = numpyro.sample("emission_logits", dist.Normal(jnp.zeros(data_dim), 1).to_event(1))
+        emission_probs =  numpyro.deterministic("emission", jax.nn.softmax(emission_logits, axis=-1)) #lat, obs
+        #numpyro.factor("emiss_constraint", jnp.where(emission_probs.std() > 0.05, 0.0, -jnp.inf))
+    
+    if duration != 'exclude':
+        if not isinstance(duration,dict):
+            with duration_plate:
+                #mean_lognormal = numpyro.sample('dur_lognormal', dist.Normal(10, 1)) #obs ##lat, obs
+                if dur_dist=='lognormal':
+                    mean_lognormal = numpyro.sample('loc_lognormal', dist.Normal(1.5, 1))
+                    std_lognormal = numpyro.sample('scale_lognormal', dist.Normal(1.0, 1))
+                    dur_param = {'loc': mean_lognormal, 'scale':std_lognormal}
+                elif dur_dist=='exponential':
+                    rate_exponential = numpyro.sample('rate_exponential', dist.Uniform(0, 1))
+                    dur_param = {'rate': rate_exponential}
+                elif dur_dist=='weibull':
+                    conc_weibull = numpyro.sample('concentration_weibull', dist.TruncatedNormal(low=0, loc=1, scale=.2))
+                    scale_weibull = numpyro.sample('scale_weibull', dist.TruncatedNormal(low=0, loc=6, scale=5))
+                    dur_param = {'concentration':conc_weibull, 'scale':scale_weibull}
+                elif dur_dist=='levy':
+                    loc_levy = numpyro.sample('loc_levy', dist.Normal(7, 1))
+                    scale_levy = numpyro.sample('scale_levy', dist.Normal(2, 1))
+                    dur_param = {'loc': loc_levy, 'scale':scale_levy}
+        else:
+            dur_param = duration
+
+    # timepoint 0: 
+    # delta_0 - probability of latent given observations and initial probability
+    # psi_0 - most likely latent given delta_1
+    with seq_plate as seq:
+        b_0 = emission_probs[:,data[seq,0]].T #seq, lat
+        logp_0 = jnp.log(transition_probs[None][seq]) + jnp.log(b_0)[:,None] #seq, lat, lat
+    delta_0 = jnp.max(logp_0, axis=1) #seq, lat
+    psi_0 = jnp.argmax(logp_0, axis=1) #seq, lat
+    y_dur_0 = jnp.ones_like(delta_0) #seq, lat # to respect different possible length depending on transitions, as many durations as states
+
+    def forward_fn(carry, obs):
+        t, y_prev, delta_prev, psi_prev, y_dur_prev = carry
+        with seq_plate as seq:
+            with handlers.mask(mask=(t<len_sequences[seq])[...,None]):
+                if duration != 'exclude': # and jnp.any(y_dur_prev)>=2:
+                    mod_emission = survival(seq, y_prev, y_dur_prev) #modify emissions based on d_obs for each state
+                else:
+                    mod_emission = emission_probs[None][seq]
+                #mod_emission = jnp.where((duration != 'exclude' and y_dur_prev>=2)[...,None], 
+                #                            survival(seq, y_prev, y_dur_prev),
+                #                            emission_probs[None][seq])
+                #mod_emission = survival(seq, y_prev, y_dur_prev)
+                # prob of being in each state + transition prob to next + prob of observation when in next state
+                # (seq, lat, 1) + (seq, lat, lat) -> (seq, lat, lat) + (seq, 1, lat) -> (seq, lat, lat)
+                logp_t = delta_prev[...,None] + jnp.log(transition_probs[None][seq]) + jnp.log(mod_emission[seq,:,obs[seq]][:,None])
+                delta_t = jnp.max(logp_t, axis=1) #max over previous states -> (seq, lat)
+                psi_t = jnp.argmax(logp_t, axis=1) # maximal proable path for each state
+                # remember obs duration
+                same_ys = obs[seq]==y_prev[seq]
+                #same_xs = psi_t==psi_prev
+                same_xs = psi_t==jnp.arange(hidden_dim)[None][seq] #whether most likely transition currently is to self
+                add_dstep = jnp.bitwise_and(same_ys[...,None], same_xs)
+                y_dur_t = jnp.where(add_dstep, y_dur_prev+1, 1)
+
+        return (t+1, obs, delta_t, psi_t, y_dur_t), (delta_t, psi_t)
+    
+    def backward_fn(carry, input):
+        t, best_next  = carry
+        psi_t, delta_t = input
+        with seq_plate as seq:
+            with handlers.mask(mask=(t<len_sequences[seq])[...,None]):
+                best_t = psi_t[seq,best_next]
+                best_delta_t = delta_t[seq,best_t]
+        return (t-1, best_t), best_delta_t
+    
+    last, (delta_stack, psi_stack) = scan(forward_fn, (1, data[:,0], delta_0, psi_0, y_dur_0), jnp.swapaxes(data, 0,1)[1:], history=1) 
+    last_bw, best_delta = scan(backward_fn, (data.shape[1]-1, jnp.argmax(delta_stack[-1], axis=-1)), (psi_stack[:-1], delta_stack[:-1]), history=1, reverse=True)
+    with seq_plate as seq:
+        best_delta_norm = jnp.log(jnp.sum(jnp.exp(best_delta[seq])/len_sequences[seq], axis=0))
+
+    #best_delta_norm = best_delta_norm - (len_sequences-jnp.max(len_sequences))/(jnp.min(len_sequences)-jnp.max(len_sequences))    
+
+    numpyro.deterministic('log_rec', best_delta_norm)
+    numpyro.factor('log', best_delta_norm)
+    #numpyro.factor('log', jnp.min(best_delta_norm))
+
+# model 8 working hmm model with forward-backward algorithm, survival emissions depending on durations different across states
+def hmm_model_hazard(data=None, data_dim=6, hidden_dim=3, transition_probs=None, emission_probs=None, duration=None, dur_dist='lognormal', dur_scale=True, subsample_size=None, eye_constraint=None): #dur_lognormal=None
+    num_sequences = data.shape[0]
+    len_sequences = jnp.sum(data>=0, axis=1)
+
+    @jax.jit
+    def survival(seq, y_prev, d_y_prev):
+        conc, scale = dur_param['concentration'], dur_param['scale']
+        hazard_func = lambda x: (scale**(-conc))*conc*x**(conc-1)
+        hazard = jnp.clip(jnp.nan_to_num(hazard_func(d_y_prev[seq][...,None]), nan=0.0), 1e-5, 1-1e-5)
+                
+        y_prev_bool = jnp.arange(data_dim) == y_prev[seq][...,None] #seq, beh
+        non_y_sum = jnp.sum(jnp.where(~y_prev_bool[:,None], emission_probs, jnp.zeros_like(emission_probs)), axis=-1) # insert dimension in y_prev_bool
+        non_y_sum = jnp.clip(non_y_sum, 1e-10, 1)
+        normalization = hazard / non_y_sum[...,None]
+        remainder = emission_probs*normalization
+        
+        modified_emission = jnp.where(y_prev_bool[:,None],                                               
+                                        1-hazard, #set survival emission
+                                        remainder,      #set remainder emission
+                                        )
+        return modified_emission
+
+    ### plates
+    seq_plate = numpyro.plate("sequence", num_sequences, subsample_size=subsample_size, dim=-2) #seq
+    latent_plate = numpyro.plate("latent", hidden_dim, dim=-1) #lat
+    duration_plate = numpyro.plate_stack("duration", (hidden_dim, data_dim), rightmost_dim=-1)
+
+    ### define variables
+    if transition_probs is None:
+        with latent_plate:
+            transition_logits = numpyro.sample("transition_logits", dist.Normal(jnp.zeros(hidden_dim), 1).to_event(1))
+            #transition_logits = numpyro.sample("transition_logits", dist.Beta(jnp.ones(hidden_dim)*50, jnp.ones(hidden_dim)*50).to_event(1))
+        transition_probs = numpyro.deterministic("transition", jax.nn.softmax(transition_logits, axis=-1)) #lat, lat
+        if eye_constraint is not None:
+            numpyro.factor("trans_constraint", jnp.where((transition_probs).diagonal() > eye_constraint, 
+                                                     0.0, -jnp.inf))
+    if emission_probs is None:
+        with latent_plate:
+            emission_logits = numpyro.sample("emission_logits", dist.Normal(jnp.zeros(data_dim), 1).to_event(1))
+        emission_probs =  numpyro.deterministic("emission", jax.nn.softmax(emission_logits, axis=-1)) #lat, obs
+        #numpyro.factor("emiss_constraint", jnp.where(jnp.sort(emission_probs, axis=0)[:,-2] < jnp.sort(emission_probs, axis=0)[:,-1]-.3, 
+        #                                             0.0, -jnp.inf))
+
+    if duration != 'exclude':
+        if not isinstance(duration,dict):
+            with duration_plate:
+                conc_weibull = numpyro.sample('concentration_weibull', dist.TruncatedNormal(low=0, loc=1, scale=.2))
+                scale_weibull = numpyro.sample('scale_weibull', dist.TruncatedNormal(low=0, loc=6, scale=5))
+                dur_param = {'concentration':conc_weibull, 'scale':scale_weibull}
+        else:
+            dur_param = duration
+
+    equ_latent = equilibrium_distribution(transition_probs)
+
+    # timepoint 0: 
+    # delta_0 - probability of latent given observations and initial probability
+    # psi_0 - most likely latent given delta_1
+    with seq_plate as seq:
+        b_0 = emission_probs[:,data[seq,0]].T #seq, lat
+        logp_0 = jnp.log(equ_latent[None][seq][...,None]) + jnp.log(transition_probs[None][seq]) + jnp.log(b_0)[:,None] #seq, lat, lat
+        #logp_0 = jnp.log(transition_probs[None][seq]) + jnp.log(b_0)[:,None]
+    delta_0 = jnp.max(logp_0, axis=1) #seq, lat
+    psi_0 = jnp.argmax(logp_0, axis=1) #seq, lat
+    y_dur_0 = jnp.ones_like(delta_0) #seq, lat # to respect different possible length depending on transitions, as many durations as states
+
+    def forward_fn(carry, obs):
+        t, y_prev, delta_prev, psi_prev, y_dur_prev = carry
+        with seq_plate as seq:
+            with handlers.mask(mask=(t<len_sequences[seq])[...,None]):
+                if duration != 'exclude': # and jnp.any(y_dur_prev)>=2:
+                    mod_emission = survival(seq, y_prev, y_dur_prev) #modify emissions based on d_obs for each state
+                else:
+                    mod_emission = emission_probs[None][seq]
+                
+                # prob of being in each state + transition prob to next + prob of observation when in next state
+                # (seq, lat, 1) + (seq, lat, lat) -> (seq, lat, lat) + (seq, 1, lat) -> (seq, lat, lat)
+                logp_t = delta_prev[...,None] + jnp.log(transition_probs[None][seq]) + jnp.log(mod_emission[seq,:,obs[seq]][:,None])
+                delta_t = jnp.max(logp_t, axis=1) #max over previous states -> (seq, lat)
+                psi_t = jnp.argmax(logp_t, axis=1) # maximal proable path for each state
+                # remember obs duration
+                same_ys = obs[seq]==y_prev[seq]
+                #same_xs = psi_t==psi_prev
+                same_xs = psi_t==jnp.arange(hidden_dim)[None][seq] #whether most likely transition currently is to self
+                add_dstep = jnp.bitwise_and(same_ys[...,None], same_xs)
+                y_dur_t = jnp.where(add_dstep, y_dur_prev+1, 1)
+
+        return (t+1, obs, delta_t, psi_t, y_dur_t), (delta_t, psi_t)
+
+    def backward_fn(carry, input):
+        t, best_next  = carry
+        #psi_t, delta_t = input
+        psi_t, delta_t, delta_prev = input
+        with seq_plate as seq:
+            with handlers.mask(mask=(t<len_sequences[seq])[...,None]):
+                best_t = psi_t[seq,best_next]
+                #best_delta_t = delta_t[seq,best_t]
+                #best_delta_t = (delta_t[seq,best_t]/(t)) #geometric mean
+                best_delta_t = (delta_t[seq]-delta_prev[seq])[seq,best_t] #devide by previous value instead by timestep
+        return (t-1, best_t), best_delta_t
+    
+    last, (delta_stack, psi_stack) = scan(forward_fn, (1, data[:,0], delta_0, psi_0, y_dur_0), jnp.swapaxes(data, 0,1)[1:], history=1) 
+    #last_bw, best_delta = scan(backward_fn, (data.shape[1]-1, jnp.argmax(delta_stack[-1], axis=-1)), (psi_stack[:-1], delta_stack[:-1]), history=1, reverse=True)
+    last_bw, best_delta = scan(backward_fn, (data.shape[1]-1, jnp.argmax(delta_stack[-1], axis=-1)), (psi_stack[1:-1], delta_stack[1:-1], delta_stack[:-2]), history=1, reverse=True)
+    with seq_plate as seq:
+        #best_delta_norm = jnp.log(jnp.sum(jnp.exp(best_delta[seq])/len_sequences[seq], axis=0))      
+        best_delta_norm = jnp.log(jnp.sum(jnp.exp(best_delta[:,seq]), axis=0)/len_sequences[seq])      
+        #best_delta_norm = jax.scipy.special.logsumexp(best_delta[:,seq], axis=0) 
+        #best_delta_norm = jnp.sum(best_delta[:,seq], axis=0)/len_sequences[seq]
+        #best_delta_norm = best_delta[:,seq]
+        #best_delta_norm = jax.scipy.special.logsumexp(delta_stack[-1,seq])
+
+    numpyro.deterministic('log_rec', best_delta_norm)
+    numpyro.factor('log', best_delta_norm)
+    #numpyro.factor('log', jnp.min(best_delta_norm))
+
+def equilibrium_distribution(p_transition):
+    n_states = p_transition.shape[0]
+    A = jnp.append(
+        arr=p_transition.T - jnp.eye(n_states),
+        values=jnp.ones(n_states).reshape(1, -1),
+        axis=0
+    )
+    # Moore-Penrose pseudoinverse = (A^TA)^{-1}A^T
+    pinv = jnp.linalg.pinv(A)
+    # Return last row
+    return pinv.T[-1]
+
+# model 8 working hmm model with forward-backward algorithm, survival emissions depending on durations different across states
+def hmm_model_hazard_messedup(data=None, data_dim=6, hidden_dim=3, transition_probs=None, emission_probs=None, duration=None, dur_dist='lognormal', dur_scale=True, subsample_size=None, eye_constraint=None): #dur_lognormal=None
+    num_sequences = data.shape[0]
+    len_sequences = jnp.sum(data>=0, axis=1)
+
+    # calculate lower and upper bounds of std to constratin model into that space
+    o_count = jnp.stack([jnp.sum(data==o, axis=1) for o in range(6)])
+    o_percentage = o_count/jnp.sum(o_count, axis=0)
+    o_pmean = jnp.mean(o_percentage, axis=1)
+    o_pstd = jnp.std(o_percentage, axis=1)
+    o_lower = jnp.clip(o_pmean-o_pstd, 0, 1)
+    o_upper = jnp.clip(o_pmean+o_pstd, 0, 1)
+
+    @jax.jit
+    def survival(seq, y_prev, d_y_prev):
+        if dur_dist=='weibull':
+            conc, scale = dur_param['concentration'], dur_param['scale']
+            hazard_func = lambda x: (scale**(-conc))*conc*x**(conc-1)
+            hazard = jnp.clip(jnp.nan_to_num(hazard_func(d_y_prev[seq][...,None]), nan=0.0), 1e-5, 1-1e-5)
+        else:
+            raise ValueError('dur_dist is other than "weibull"')
+                
+        y_prev_bool = jnp.arange(data_dim) == y_prev[seq][...,None] #seq, beh
+        non_y_sum = jnp.sum(jnp.where(~y_prev_bool[:,None], emission_probs, jnp.zeros_like(emission_probs)), axis=-1) # insert dimension in y_prev_bool
+        non_y_sum = jnp.clip(non_y_sum, 1e-10, 1)
+        normalization = hazard / non_y_sum[...,None]
+        remainder = emission_probs*normalization
+        
+        modified_emission = jnp.where(y_prev_bool[:,None],                                               
+                                        1-hazard, #set survival emission
+                                        remainder,      #set remainder emission
+                                        )
+        return modified_emission
+
+    ### plates
+    seq_plate = numpyro.plate("sequence", num_sequences, subsample_size=subsample_size, dim=-2) #seq
+    latent_plate = numpyro.plate("latent", hidden_dim, dim=-1) #lat
+    duration_plate = numpyro.plate_stack("duration", (hidden_dim, data_dim), rightmost_dim=-1)
+
+    ### define variables
+    if transition_probs is None:
+        with latent_plate:
+            transition_logits = numpyro.sample("transition_logits", dist.Normal(jnp.zeros(hidden_dim), 1).to_event(1))
+        transition_probs = numpyro.deterministic("transition", jax.nn.softmax(transition_logits, axis=-1)) #lat, lat
+        if eye_constraint is not None:
+            numpyro.factor("trans_constraint", jnp.where((transition_probs).diagonal() > eye_constraint, 
+                                                     0.0, -jnp.inf))
+    if emission_probs is None:
+        with latent_plate:
+            emission_logits = numpyro.sample("emission_logits", dist.Normal(jnp.zeros(data_dim), 1).to_event(1))
+        emission_probs =  numpyro.deterministic("emission", jax.nn.softmax(emission_logits, axis=-1)) #lat, obs
+        #numpyro.factor("emiss_constraint", jnp.where(emission_probs.std() > 0.1, 0.0, -jnp.inf))
+
+    equ_latent = equilibrium_distribution(transition_probs)
+    equ_obs = jnp.sum(equ_latent[:,None] * emission_probs, axis=0)
+    numpyro.deterministic("o_lower", o_lower)
+    numpyro.deterministic("o_upper", o_upper)
+    numpyro.deterministic("equil_obs", equ_obs)
+    equ_constraint = jnp.where(jnp.all(jnp.bitwise_and(equ_obs>=o_lower, equ_obs<=o_upper)), 0.0, -jnp.inf)
+    numpyro.deterministic("equil_constraint", equ_constraint)
+    #numpyro.factor("equillibrium_constraint", equ_constraint)
+    
+    if duration != 'exclude':
+        if not isinstance(duration,dict):
+            with duration_plate:
+                if dur_dist=='weibull':
+                    conc_weibull = numpyro.sample('concentration_weibull', dist.TruncatedNormal(low=0, loc=1, scale=.2))
+                    scale_weibull = numpyro.sample('scale_weibull', dist.TruncatedNormal(low=0, loc=6, scale=5))
+                    dur_param = {'concentration':conc_weibull, 'scale':scale_weibull}
+                else:
+                    raise ValueError('dur_dist is other than "weibull"')
+        else:
+            dur_param = duration
+
+    # timepoint 0: 
+    # delta_0 - probability of latent given observations and initial probability
+    # psi_0 - most likely latent given delta_1
+    with seq_plate as seq:
+        b_0 = emission_probs[:,data[seq,0]].T #seq, lat
+        #logp_0 = jnp.log(transition_probs[None][seq]) + jnp.log(b_0)[:,None] #seq, lat, lat
+        logp_0 = jnp.log(equ_latent[None][seq][...,None]) + jnp.log(transition_probs[None][seq]) + jnp.log(b_0)[:,None] #seq, lat, lat
+    delta_0 = jnp.max(logp_0, axis=1) #seq, lat
+    psi_0 = jnp.argmax(logp_0, axis=1) #seq, lat
+    y_dur_0 = jnp.ones_like(delta_0) #seq, lat # to respect different possible length depending on transitions, as many durations as states
+
+    def forward_fn(carry, obs):
+        t, y_prev, delta_prev, psi_prev, y_dur_prev = carry
+        with seq_plate as seq:
+            with handlers.mask(mask=(t<len_sequences[seq])[...,None]):
+                if duration != 'exclude':
+                    mod_emission = survival(seq, y_prev, y_dur_prev) #modify emissions based on d_obs for each state
+                else:
+                    mod_emission = emission_probs[None][seq]
+
+                # prob of being in each state + transition prob to next + prob of observation when in next state
+                # (seq, lat, 1) + (seq, lat, lat) -> (seq, lat, lat) + (seq, 1, lat) -> (seq, lat, lat)
+                logp_t = delta_prev[...,None] + jnp.log(transition_probs[None][seq]) + jnp.log(mod_emission[seq,:,obs[seq]][:,None])
+                delta_t = jnp.max(logp_t, axis=1) #max over previous states -> (seq, lat)
+                psi_t = jnp.argmax(logp_t, axis=1) # maximal proable path for each state
+                # remember obs duration
+                same_ys = obs[seq]==y_prev[seq]
+                #same_xs = psi_t==psi_prev
+                same_xs = psi_t==jnp.arange(hidden_dim)[None][seq] #whether most likely transition currently is to self
+                add_dstep = jnp.bitwise_and(same_ys[...,None], same_xs)
+                y_dur_t = jnp.where(add_dstep, y_dur_prev+1, 1)
+
+        return (t+1, obs, delta_t, psi_t, y_dur_t), (delta_t, psi_t)
+    
+    def backward_fn(carry, input):
+        t, best_next  = carry
+        psi_t, delta_t, delta_prev = input
+        with seq_plate as seq:
+            with handlers.mask(mask=(t<len_sequences[seq])[...,None]):
+                best_t = psi_t[seq,best_next]
+                best_delta_t = delta_t[seq,best_t]
+                #best_delta_t = (delta_t[seq,best_t]/(t)) *10#jnp.mean(len_sequences) 
+                #best_delta_t = (delta_t[seq]-delta_prev[seq])[seq,best_t] *10 #devide by previous value instead by timestep
+        return (t-1, best_t), best_delta_t
+    
+    last, (delta_stack, psi_stack) = scan(forward_fn, (1, data[:,0], delta_0, psi_0, y_dur_0), jnp.swapaxes(data, 0,1)[1:], history=1) 
+    #last_bw, best_delta = scan(backward_fn, (data.shape[1]-1, jnp.argmax(delta_stack[-1], axis=-1)), (psi_stack[:-1], delta_stack[:-1], delta_stack[:-1]), history=1, reverse=True)
+    last_bw, best_delta = scan(backward_fn, (data.shape[1]-1, jnp.argmax(delta_stack[-1], axis=-1)), (psi_stack[1:-1], delta_stack[1:-1], delta_stack[:-2]), history=1, reverse=True)
+    with seq_plate as seq:
+        #best_delta_norm = jnp.log(jnp.sum(jnp.exp(best_delta[seq])/len_sequences[seq], axis=0))      
+        best_delta_norm = jnp.log(jnp.sum(jnp.exp(best_delta[:,seq]), axis=0)/len_sequences[seq])   
+        #best_delta_norm = jnp.log(jnp.sum(jnp.exp(delta_stack[-1][seq]), axis=0)/len_sequences[seq])    
+
+    numpyro.deterministic('log_rec', best_delta_norm)
+    numpyro.factor('log', best_delta_norm)
 
 # custom initailisation strategy, that defaults to init_to_median if values are not provided
-def init_to_custom(site=None, values={}, init_strategy_rest=init_to_median, **strategy_kwargs):
+def init_to_custom(site=None, values={}, init_strategy_rest='init_to_uniform', **strategy_kwargs):
+    dispatcher = {
+        'init_to_feasible': init_to_feasible,
+        'init_to_mean': init_to_mean,
+        'init_to_median': init_to_median,
+        'init_to_sample': init_to_sample,
+        'init_to_uniform': init_to_uniform,
+    }
+    
     if site is None:
-        return partial(init_to_custom, values=values)
+        return partial(init_to_custom, values=values, init_strategy_rest=init_strategy_rest, **strategy_kwargs)
     if site["type"] == "sample" and not site["is_observed"]:
         if site["name"] in values:
             return values[site["name"]]
         else:
-            return init_strategy_rest(site, **strategy_kwargs)
+            return dispatcher[init_strategy_rest](site, **strategy_kwargs)
         
 # Viterbi
-def viterbi(obs, transitons_prob, emissions_prob, dur_param, initial_prob=None):
+def viterbi(obs, transitons_prob, emissions_prob, dur_param=None, dur_dist=dist.LogNormal, initial_prob=None):
 
-    def survival(y_prev, d_y):
+    """def survival(y_prev, d_y):
+        o_states = jnp.arange(b.shape[1])
+        duration_dist = dur_dist(**dur_param)
         b_survival = jnp.clip(1 - d_dist.cdf(d_y), 1e-10, 1) #get probability at duration from survival curve
 
         y_prev_bool = o_states == y_prev #boolean of previous observation
@@ -219,6 +647,24 @@ def viterbi(obs, transitons_prob, emissions_prob, dur_param, initial_prob=None):
                           b_survival, #set survival emission
                           b_remainder,              #set remainder emission
                           )
+        return jnp.log(b_new)"""
+
+    def survival(y_prev, d_y):
+        o_states = jnp.arange(b.shape[1])
+        duration_dist = dur_dist(**dur_param)
+        probdens = jnp.clip(jnp.exp(duration_dist.log_prob(d_y)), 1e-10, 1)
+        survival = jnp.clip(1 - duration_dist.cdf(d_y), 1e-10, 1)
+        hazard =  jnp.clip(jnp.nan_to_num(probdens / survival, nan=0.0), 1e-10, 1)
+                
+        y_prev_bool = o_states == y_prev #boolean of previous observation
+        non_y_sum = jnp.sum(jnp.where(~y_prev_bool, jnp.exp(b), jnp.zeros_like(b)), axis=-1) # sum over prob of previously not encountered observation
+        normalization = hazard / non_y_sum[...,None]
+        remainder = jnp.exp(b)*normalization
+        
+        b_new = jnp.where(y_prev_bool,
+                            1-hazard, #set survival emission
+                            remainder,      #set remainder emission
+                            )
         return jnp.log(b_new)
 
     # a - transitions
@@ -228,8 +674,6 @@ def viterbi(obs, transitons_prob, emissions_prob, dur_param, initial_prob=None):
     a = jnp.log(transitons_prob)
     b = jnp.log(emissions_prob)
     pi = jnp.log(initial_prob) if initial_prob is not None else jnp.log(jnp.ones(a.shape[0])/a.shape[0])
-    d_dist = dist.LogNormal(dur_param)
-    o_states = jnp.arange(b.shape[1])
 
     # timepoint 0: 
     # delta_1 - probability of latent given observations and initial probability
@@ -244,7 +688,10 @@ def viterbi(obs, transitons_prob, emissions_prob, dur_param, initial_prob=None):
     psi = jnp.zeros((obs.shape[0], a.shape[0])).at[0].set(psi_1)
     for t in range(1, len(obs)):
         a_t = (delta[t-1] + a.T).T # current transition prob, considering prob of being in each state
-        b_t = survival(obs[t-1], d_obs) #modify emissions based on d_obs for each state
+        if dur_param is not None:
+            b_t = survival(obs[t-1], d_obs) #modify emissions based on d_obs for each state
+        else:
+            b_t = b
         comb_prob = a_t + b_t[:,obs[t]] # combined probability of transitions given history and emission into current obs
         delta_t = jnp.max(comb_prob, axis=0) # probability of maximal probable path for each state
         psi_t = jnp.argmax(comb_prob, axis=0) # maximal proable path for each state
@@ -313,36 +760,75 @@ from numpyro.infer import MCMC, NUTS, HMCECS, BarkerMH, HMC
 from numpyro.handlers import reparam
 from numpyro.infer.reparam import LocScaleReparam
 import pickle
-def run_mcmc(rng_key, data_obs, model_kwargs={}, nuts_kwargs={}, hmcecs_kwargs=None, mcmc_kwargs={}, num_chunks=1, outpath='mcmc.pkl'):
-    """reparam_model = reparam(hmm_model_fb, config={"transition_logits": LocScaleReparam(0),
-                                                  "emission_logits": LocScaleReparam(0),})"""
-    if nuts_kwargs.pop('thisIsBarkerMH',False):
-        nuts_kernel = BarkerMH(hmm_model_fb, **nuts_kwargs)
-    elif nuts_kwargs.pop('thisIsHMC',False):
-        nuts_kernel = HMC(hmm_model_fb, **nuts_kwargs)
-    else:
-        nuts_kernel = NUTS(hmm_model_fb, **nuts_kwargs)
+
+def low_std_chains(mcmc,ignore_keys=['equil_constraint', 'o_lower','o_upper','equil_obs', 'logp_rec', 'logp']):
+    posterior_samples = mcmc.get_samples(group_by_chain=True)
+    affect_chain_across_keys = jnp.array([], dtype=int)
+    for key in posterior_samples:
+        if key in ignore_keys:
+            continue
+        low_std = jnp.std(posterior_samples[key],axis=1) <= 1e-5
+        affect_chain = jnp.where(jnp.any(low_std.reshape(mcmc.num_chains,-1), axis=1))[0]
+        affect_chain_across_keys = jnp.hstack([affect_chain_across_keys,affect_chain])
+        if jnp.any(low_std):
+            print(f'UserWarning: {key} posterior samples appears to have a single value or no finite values in chain {affect_chain}')
+    affect_chain_across_keys = jnp.unique(affect_chain_across_keys)
+    return affect_chain_across_keys
+
+def replace_bad_chain(mcmc,r0):
+    affect_chain_across_keys = low_std_chains(mcmc)
+    if affect_chain_across_keys.size > 0:
+        print(f'UserWarning: posterior samples appear to have a single value or no finite values in chain {affect_chain_across_keys}. Changing rng_keys for those.')
+    r1 = r0.at[affect_chain_across_keys].set(jax.vmap(lambda x: random.split(x, num=1))(r0[affect_chain_across_keys]).squeeze())
+    return r1, affect_chain_across_keys.size==0
+
+def run_mcmc(rng_key, data_obs, model_kwargs={}, kernel_kwargs={}, hmcecs_kwargs=None, mcmc_kwargs={}, num_chunks=1, outpath='mcmc.pkl', model=hmm_model_fb):
+    #reparam_model = reparam(model, config={"dur_stdlognormal": LocScaleReparam(0),
+    #                                              "dur_lognormal": LocScaleReparam(0),})
+    kernel_type = kernel_kwargs.pop('kernel_type',None)
+    if kernel_type == 'barkermh':
+        print('Kernel used is barkermh')
+        kernel = BarkerMH(model, **kernel_kwargs)
+    elif kernel_type == 'nuts':
+        print('Kernel used is nuts')
+        kernel = NUTS(model, **kernel_kwargs)
+        
     extra_fields=['potential_energy']
     if hmcecs_kwargs is not None:
-        nuts_kernel = HMCECS(nuts_kernel, **hmcecs_kwargs, ) 
+        kernel = HMCECS(kernel, **hmcecs_kwargs, ) 
         #model_kwargs['subsample_size'] = np.ceil(data_obs.shape[0]/hmcecs_kwargs['num_blocks']).astype(int) #10 #
         extra_fields = []
     else:
         model_kwargs.pop('subsample_size',None)
-    mcmc = MCMC(nuts_kernel, **mcmc_kwargs)
+    mcmc = MCMC(kernel, **mcmc_kwargs)
+
+    warmup_key, rng_key = random.split(rng_key)
+    warmup_key = random.split(warmup_key, num=mcmc_kwargs['num_chains'])
+
+    # testrun chain with 100 samples:
+    print('Testrun mcmc to check bad initialisation.')
+    import copy
+    all_passed = False
+    mcmc_testrun = copy.copy(mcmc)
+    mcmc_testrun.num_warmup = 100
+    mcmc_testrun.progress_bar = False
+    test_i = 0
+    while not all_passed:
+        if test_i >= 10:
+            break
+        print(f'testrun iter: {test_i}')
+        mcmc_testrun.warmup(warmup_key, data_obs, **model_kwargs, extra_fields=extra_fields, collect_warmup=True)
+        warmup_key, all_passed = replace_bad_chain(mcmc_testrun, warmup_key)
+        test_i += 1
+    #print('NO TESTRUN MADE TO CHECK BAD INITIALISATION')
+
+    # warmup
+    mcmc.warmup(warmup_key, data_obs, **model_kwargs, extra_fields=extra_fields, collect_warmup=True)
+    with open(outpath.replace('.pkl','_warmup.pkl'), 'wb') as f:
+        pickle.dump(mcmc, f)
+
+    # sampling
     mcmc.run(rng_key, data_obs, **model_kwargs, extra_fields=extra_fields,)
-    for i in range(num_chunks):
-        if i > 0:
-            print(f"Finished chunk {i-1} with {mcmc_kwargs['num_samples']} samples drawn.")
-            with open(outpath.replace('.pkl', f'_{(i)}.pkl'), 'wb') as f:
-                pickle.dump(mcmc, f)
-            rng_key = mcmc.post_warmup_state.rng_key
-        warmup_key, rng_key = random.split(rng_key)
-        mcmc.warmup(warmup_key, data_obs, **model_kwargs, extra_fields=extra_fields, collect_warmup=True)
-        with open(outpath.replace('.pkl','_warmup.pkl'), 'wb') as f:
-            pickle.dump(mcmc, f)
-        mcmc.run(rng_key, data_obs, **model_kwargs, extra_fields=extra_fields,)
-    
     with open(outpath, 'wb') as f:
         pickle.dump(mcmc, f)
     return mcmc
@@ -361,4 +847,49 @@ def run_svi(model, guide, rng_key, data_obs, svi_kwargs={}, model_kwargs={}, out
         pickle.dump(svi_result, f)
     return params
 
+
+from scipy.optimize import fsolve
+from scipy.special import gamma
+from scipy.stats import weibull_min
+def estimate_weibull_params(mean, std):
+    """
+    Estimates the shape (concentration) and scale parameters 
+    of a 2-parameter Weibull distribution from its mean and std dev.
+    """
+    # Define the target equation based on CV^2 (coefficient of variation squared)
+    target_cv_sq = (std / mean) ** 2
     
+    def objective_function(c):
+        # Prevent math domain errors for negative/zero shape parameters during optimization
+        if c <= 0:
+            return 1e6
+        
+        theoretical_cv_sq = (gamma(1 + 2/c) / (gamma(1 + 1/c) ** 2)) - 1
+        return theoretical_cv_sq - target_cv_sq
+
+    # Initial guess for the shape parameter 'c' based on a standard empirical approximation
+    initial_guess = (std / mean) ** (-1.086)
+    
+    # Solve for shape parameter c
+    shape_param = fsolve(objective_function, x0=initial_guess)[0]
+    
+    # Analytical solve for scale parameter lambda
+    scale_param = mean / gamma(1 + 1/shape_param)
+    
+    return shape_param, scale_param
+
+def load_modelparams(model_file='None',outpath=''):
+    if model_file!='None':
+        try: # try to treat model_file as complete path
+            with open(model_file, 'r') as file:
+                params = json.load(file)
+            print(f"Loaded parameters from {model_file}")
+        except Exception:
+            try: # try to treat model_file as file in outpath
+                with open(os.path.join(os.path.dirname(outpath), model_file), 'r') as file:
+                    params = json.load(file)
+                print(f"Loaded parameters from {os.path.join(os.path.dirname(outpath), model_file)}")
+            except FileNotFoundError as e:
+                raise FileNotFoundError(f"No file under '{model_file}' or '{os.path.join(os.path.dirname(outpath), model_file)}'")
+        params = {k: jnp.array(v) for k, v in params.items()} # transfer to jax
+        return params
