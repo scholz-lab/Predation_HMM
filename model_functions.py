@@ -24,7 +24,6 @@ def hmm_fw(tr, em, obs, seq_plate=None):
     len_sequences = jnp.sum(obs>=0, axis=1)
     equ_latent = equilibrium_distribution(tr)
     mask = jnp.where(obs >= 0, True, False)
-    #print(equ_latent, tr, em)
 
     if seq_plate is None:
         seq_plate = numpyro.plate("sequence", obs.shape[0], dim=-1)
@@ -141,21 +140,20 @@ def hmm_viterbi(tr, em, obs, dur_param=None, duration=False, seq_plate=None, ret
     best_stack = jnp.where(mask, best_stack, jnp.full_like(best_stack,-1))
     return jnp.swapaxes(best_stack, 0,1), jnp.swapaxes(delta_stack, 0,1), jnp.swapaxes(psi_stack, 0,1)
 
+"""def metropolis_hastings_acceptance(curr_likilihood, proposal_likelihood, rng_key):
+    acceptance_ratio = proposal_likelihood / curr_likilihood
+    threshold = jax.random.uniform(rng_key, minval=0, maxval=1)
+    if acceptance_ratio > threshold:
+        return True
+    return False
+
+def tempering_wrapper(n_temps=10, ):"""
+
 def hmm_model_fw(data, n_states, n_obs=6, 
                  transition=None,
                  emission=None,
                  duration=False, dur_dist=None, dur_dim='lxo',
-                 eye_constraint=True,
-                 scale=None,
-                 tracker_ref=None,
-                 max_sample=1000):
-
-    if tracker_ref is not None:
-        idx = tracker_ref.current_iteration
-        annealing = jnp.linspace(.5,1.,max_sample)
-        scale = annealing[idx]
-    else:
-        scale=1.
+                 eye_constraint=True, scale=1.):
 
     seq_plate = numpyro.plate("sequence", data.shape[0], dim=-2)
     
@@ -194,7 +192,7 @@ def hmm_model_fw(data, n_states, n_obs=6,
         logp = hmm_viterbi(transition, emission, data, dur_param, duration=True, return_ll_best=True, seq_plate=seq_plate)
 
     numpyro.deterministic('logp', logp)
-    with handlers.scale(scale=scale):
+    with numpyro.handlers.scale(scale=scale):
         numpyro.factor('logp_factor', logp)
 
 class WarmupTracker:
@@ -207,9 +205,16 @@ class MonitoredBarkerMH(BarkerMH):
         tracker.current_iteration = state.i
         return super().sample_step(state, model_args, model_kwargs)
 
-from numpyro.contrib.tfp.mcmc import ReplicaExchangeMC
-import tensorflow_probability as tfp
-def run_mcmc(rng_key, data_obs, model_kwargs={}, kernel_kwargs={}, mcmc_kwargs={}, outpath='mcmc.pkl', model=hmm_model_fw):
+from numpyro.contrib.tfp.mcmc import TFPKernel, ReplicaExchangeMC, HamiltonianMonteCarlo
+import tensorflow_probability.substrates.jax as tfp
+import dill
+
+def run_mcmc(rng_key, data_obs, model_kwargs={}, kernel_kwargs={}, mcmc_kwargs={}, outpath='mcmc.pkl', model=hmm_model_fw, exchange_during_sample=True):
+
+    def make_kernel_fn_mala(target_log_prob_fn, seed=None):
+        return tfp.mcmc.MetropolisAdjustedLangevinAlgorithm(target_log_prob_fn=target_log_prob_fn,
+                                                step_size=jnp.ones([len(inverse_temperatures), 1]) * 0.001, 
+                                                )
     # kernel
     kernel_type = kernel_kwargs.pop('kernel_type',None)
     if kernel_type == 'barkermh':
@@ -218,24 +223,16 @@ def run_mcmc(rng_key, data_obs, model_kwargs={}, kernel_kwargs={}, mcmc_kwargs={
     elif kernel_type == 'nuts':
         print('Kernel used is nuts')
         kernel = NUTS(model, **kernel_kwargs)
-    elif kernel_type == 'monitoredbarkermh':
-        print('Kernel used is monitoredbarkermh')
-        tracker = WarmupTracker()
-        kernel = MonitoredBarkerMH(model, **kernel_kwargs)
-        model_kwargs['tracker_ref'] = tracker
-        model_kwargs['max_sample'] = mcmc_kwargs['num_warmup']
-    elif kernel_type == 'replicaexchangemc':
-        num_replicas = 5
-        inverse_temperatures = jnp.linspace(1,1/num_replicas,num_replicas)  # 1.0 should be your target replica
-        
-        def make_kernel_fn(target_log_prob_fn):
-            return BarkerMH(potential_fn=target_log_prob_fn, **kernel_kwargs)
-        
-        kernel = ReplicaExchangeMC(
-            model=model,
-            inverse_temperatures=inverse_temperatures,
-            make_kernel_fn=make_kernel_fn,
-            init_strategy=kernel_kwargs['init_strategy'])
+    elif kernel_type == 'replicaexchangemc_mala':
+        inverse_temperatures = kernel_kwargs['inverse_temperatures']
+        init_strategy = kernel_kwargs.pop('init_strategy',None)
+        prob_swap = kernel_kwargs['prob_swap']
+        kernel = TFPKernel[tfp.mcmc.ReplicaExchangeMC](model=model,
+                                                        inverse_temperatures=inverse_temperatures,
+                                                        init_strategy=init_strategy,
+                                                        make_kernel_fn=make_kernel_fn_mala,
+                                                        swap_proposal_fn=tfp.mcmc.default_swap_proposal_fn(prob_swap=prob_swap),                                                        
+                                                        )
 
 
     # mcmc
@@ -245,13 +242,25 @@ def run_mcmc(rng_key, data_obs, model_kwargs={}, kernel_kwargs={}, mcmc_kwargs={
     # warmup
     warmup_key, rng_key = random.split(rng_key)
     warmup_key = random.split(warmup_key, num=mcmc_kwargs['num_chains'])
-    mcmc.warmup(warmup_key, data_obs, **model_kwargs, collect_warmup=True, extra_fields=['accept_prob'])
+    mcmc.warmup(warmup_key, data_obs, **model_kwargs, collect_warmup=True, )#extra_fields=['accept_prob'])
     with open(outpath.replace('.pkl','_warmup.pkl'), 'wb') as f:
-        pickle.dump(mcmc, f)#, protocol=pickle.HIGHEST_PROTOCOL)
+        dill.dump(mcmc, f)#, protocol=pickle.HIGHEST_PROTOCOL)
 
-    model_kwargs.pop('tracker_ref', None)
+    if kernel_type == 'replicaexchangemc_mala' and not exchange_during_sample:
+        print('prob_swap for replicaexchangemc is set to 0.0 during sampling.')
+        last_state = mcmc.last_state
+        kernel = TFPKernel[tfp.mcmc.ReplicaExchangeMC](model=model,
+                                                        inverse_temperatures=inverse_temperatures,
+                                                        init_strategy=init_strategy,
+                                                        make_kernel_fn=make_kernel_fn_mala,
+                                                        swap_proposal_fn=tfp.mcmc.default_swap_proposal_fn(prob_swap=0),                                                        
+                                                        )
+        mcmc = MCMC(kernel, **mcmc_kwargs)
+        mcmc.post_warmup_state = last_state
+        mcmc._warmup_state = last_state
+
     # sampling
-    mcmc.run(rng_key, data_obs, **model_kwargs, extra_fields=['accept_prob'])
+    mcmc.run(rng_key, data_obs, **model_kwargs,)# extra_fields=['accept_prob'])
     with open(outpath, 'wb') as f:
-        pickle.dump(mcmc, f)#, protocol=pickle.HIGHEST_PROTOCOL)
+        dill.dump(mcmc, f)#, protocol=pickle.HIGHEST_PROTOCOL)
     return mcmc

@@ -7,6 +7,8 @@ from scipy import stats
 import argparse
 import itertools
 import time
+from tqdm import tqdm
+import json
 
 import numpyro
 import numpyro.distributions as dist
@@ -22,6 +24,7 @@ from durhmm import trace_posterior_distplot, load_modelparams
 from model_functions import equilibrium_distribution, hmm_viterbi
 
 import arviz as az
+from numpyro_stats import waic
 
 # %%
 def bout_duration(arr):
@@ -114,8 +117,10 @@ def align_mcmc_chains(chains):
     
     return aligned, sort_row_idx
 
-def get_aligned_params(mcmc):
-    posterior_samples = mcmc.get_samples(group_by_chain=True)
+def get_aligned_params(mcmc=None, posterior_samples=None):
+    assert mcmc is None or posterior_samples is None
+    if posterior_samples is None:
+        posterior_samples = mcmc.get_samples(group_by_chain=True)
     parameter_names = list(posterior_samples.keys())
     parameter_names.remove('logp')
     
@@ -215,6 +220,43 @@ class HMM():
         self.sequences = jnp.stack((hidden[:size], obs_seq))
         return obs_seq
 
+def swap_symmetric_labelswitches(arr):
+    pairs = list(itertools.combinations(range(arr.shape[1]),2))
+    
+    if len(arr.shape) == 3:
+        x_ij = []
+        mean_arr = jnp.mean(arr, axis=0)
+        for idx, (i,j) in enumerate(pairs):
+            max_diff_idx = jnp.argmax(abs(mean_arr[i]-mean_arr[j]))
+            x_ij.append(arr[:,:,max_diff_idx])
+        x_ij = jnp.stack(x_ij)
+        
+    y_ij = x_ij.copy()
+    s = jnp.ones(arr.shape[:2])*jnp.arange(arr.shape[1])
+    
+    margin = 0.0
+    for k in tqdm(range(1, len(arr))):
+        swapped = {}
+        for idx, (i,j) in enumerate(pairs):
+            k_i = x_ij[idx,k,i]
+            k_j = x_ij[idx,k,j]
+            p_i = y_ij[idx,k-1,i]
+            p_j = y_ij[idx,k-1,j]
+            c1 = (k_i - p_i)**2 + (k_j - p_j)**2
+            c2 = (k_j - p_i)**2 + (k_i - p_j)**2
+            
+            if c2 < c1 - margin:
+                if i in swapped.keys() or j in swapped.keys():
+                    print(f'USERWARNING {i} or {j} already in swapped.keys(): {swapped.keys()}', end=' ')
+                swapped[i] = j
+        for idx, (i,j) in enumerate(pairs):
+            if (i,j) in swapped.items():
+                y_ij = y_ij.at[idx,k,i].set(x_ij[idx,k,j])
+                y_ij = y_ij.at[idx,k,j].set(x_ij[idx,k,i])
+                s = s.at[k,i].set(j)  
+                s = s.at[k,j].set(i)  
+    return s
+
 # %%
 # main function
 def main(mpath, basemodel, include):
@@ -233,7 +275,7 @@ def main(mpath, basemodel, include):
     without_duration = 'te' in [s.casefold() for s in mfile_split]
     rng_key = random.PRNGKey(0)   
 
-    # %% Load and prepare data
+    # %% Load and prepare data ##################################################################################
     # load WT dataset
     exp_loc_batch = {}
     on = 'slurm' # or 'local'
@@ -281,7 +323,7 @@ def main(mpath, basemodel, include):
         data_obs = data_obs.at[i,:len(d)].set(d)
 
     #######################################################################################################
-    # %% Open MCMC file 
+    # %% Open MCMC file ###################################################################################
     with open(mpath, 'rb') as file:
         mcmc = pickle.load(file)
 
@@ -292,7 +334,7 @@ def main(mpath, basemodel, include):
         az.plot_trace(mcmc_arviz, axes=axs);
     except Exception as e:
         print(f'UserWarning: arviz could not be plotted because of {e}')
-    plt.savefig(os.path.join(os.path.dirname(mpath),os.path.basename(mpath).replace('.pkl','arviz.pdf')), bbox_inches='tight')
+    plt.savefig(os.path.join(os.path.dirname(mpath),os.path.basename(mpath).replace('.pkl','arvizorg.pdf')), bbox_inches='tight')
     plt.show()
 
     # %% check for chains with low std across samples in any parameter, which could indicate a chain that got stuck in a local mode
@@ -305,16 +347,71 @@ def main(mpath, basemodel, include):
         if jnp.any(low_std):
             print(f'UserWarning: {key} posterior samples appears to have a single value or no finite values in chain {affect_chain}')
     affect_chain_across_keys = jnp.unique(affect_chain_across_keys)
+    good = ~jnp.isin(jnp.arange(mcmc.num_chains), affect_chain_across_keys)
 
-    # %% aligning MCMC chains to resolve label switching
     n_ch = mcmc.num_chains
     n_spl = mcmc.num_samples // mcmc.thinning
-    if 'em' in posterior_samples.keys():
-        aligned_posterior_samples, posterior_samples, sort_index = get_aligned_params(mcmc)
+    # %% sorting samples when symetric label switching occurred
+    if True:
+        swap_index = jnp.ones((n_ch, n_spl, mcmc._kwargs['n_states']))*jnp.arange(mcmc._kwargs['n_states'])
+        for i,arr in enumerate(posterior_samples['em']):
+            s_ = swap_symmetric_labelswitches(arr)
+            swap_index = swap_index.at[i].set(s_)
+        sorted_posterior_samples = {}
+        for k in posterior_samples.keys():
+            print(k)
+            sorted_posterior_samples[k] = jnp.take_along_axis(posterior_samples[k], swap_index[...,None].astype(int), axis=2)
+            if 'tr' in k:
+                sorted_posterior_samples[k] = jnp.take_along_axis(sorted_posterior_samples[k], swap_index[:,:,None].astype(int), axis=3)
+        print('Sorted switched labels within sampling.')
+    else:
+        sorted_posterior_samples = posterior_samples
+
+    # %% aligning MCMC chains to resolve label switching
+    if 'em' in sorted_posterior_samples.keys():
+        aligned_posterior_samples, _, sort_index = get_aligned_params(posterior_samples=sorted_posterior_samples)
         print(sort_index)
     else:
         aligned_posterior_samples = mcmc.get_samples(group_by_chain=True)
+    
+    # %% plot traces using arviz
+    mcmc_arviz = az.from_dict(aligned_posterior_samples)
+    try:
+        fig, axs = plt.subplots(len(aligned_posterior_samples),2, figsize=(10,2*len(aligned_posterior_samples)))
+        az.plot_trace(mcmc_arviz, axes=axs);
+        plt.savefig(os.path.join(os.path.dirname(mpath),os.path.basename(mpath).replace('.pkl','arviz.pdf')), bbox_inches='tight')
+        plt.show()
+    except Exception as e:
+        print(f'UserWarning: arviz could not be plotted because of {e}')
+
+    #########################################################################################################################
+    # %% Calculate statistics like rhat / waic / converged chains
+    statistics = {}
+    
+    if len(good)>=2:
+        log_posterior = posterior_samples['logp']
+        statistics['mean_log'] =  jnp.mean(log_posterior).tolist()
+        statistics['mean_log_perchain'] =  jnp.mean(log_posterior.reshape(log_posterior.shape[0],-1), axis=1).tolist()
         
+        waic_score, eff_par = waic(log_posterior.reshape(-1,log_posterior.shape[-1]))
+        statistics['waic'] =  {'score': waic_score.tolist(), 'n_eff': eff_par.tolist()}
+
+        waic_score_ch, eff_par_ch = [],[]
+        for ch in range(n_ch):
+            w,e = waic(log_posterior[ch])
+            waic_score_ch.append(w.tolist())
+            eff_par_ch.append(e.tolist())
+        statistics['waic_perchain'] = {'score': waic_score_ch,'n_eff':eff_par_ch}
+
+        sel_posterior_samples = {k:v for k,v in aligned_posterior_samples.items() if k in ['tr','em', 'concentration_weibull', 'scale_weibull']}
+        mean_rhat = get_rhat(samples=sel_posterior_samples, mean=True)
+        statistics['mean_rhat'] = {k:v.tolist() for k,v in mean_rhat.items()}
+        rhat = get_rhat(samples=sel_posterior_samples, mean=False)
+        statistics['rhat'] = {k:v.tolist() for k,v in rhat.items()}
+    
+    with open(os.path.join(os.path.dirname(mpath),os.path.basename(mpath).replace('.pkl','stats.json')), 'w') as file:
+        json.dump(statistics, file)
+
 
     # %% plotting posterior distributions across chains
     plot_params = [p for p in ['em', 'tr'] if p in aligned_posterior_samples.keys()]
@@ -356,7 +453,6 @@ def main(mpath, basemodel, include):
 
     # %% get Rhat values for all parameters, excluding chains with low std across samples in any parameter
     infostr += f'\nChains with low std across samples in any parameter: {affect_chain_across_keys}'
-    good = ~jnp.isin(jnp.arange(n_ch), affect_chain_across_keys)
     infostr += f'\nChains used for good_Rhat calculation: {jnp.arange(n_ch)[good]}'
     if sum(good)>=2:
         aligned_posterior_samples_good = {k:v[good] for k,v in aligned_posterior_samples.items()}
@@ -409,30 +505,22 @@ def main(mpath, basemodel, include):
     mean_posterior['eq'] = equilibrium_distribution(mean_posterior['tr'])
     if not(basemodel is None or basemodel=='None'):
         basemodel_params['eq'] = equilibrium_distribution(basemodel_params['tr'])
-    """from numpyro.infer.util import log_density
-    model_kwargs={'hidden_dim': n_latent,
-                'duration': not without_duration,
-                'transition_probs': None, #'NotImplemented' if 'T' in mfile else
-                'emission_probs': None, #'NotImplemented' if 'E' in mfile else 
-                'duration': None, #(mu_lognormal(init_dur, init_std), std_lognormal(init_dur, init_std)) if 'D' in mfile else
-                'dur_dist': mcmc._kwargs['dur_dist'],
-                }
-    if 'NotImplemented' in model_kwargs.values():
-        raise NotImplementedError("not implemented yet for fixed transition or emission probabilities")
-        
+    
+    """
+    from numpyro.infer.util import log_density
+    model_kwargs = mcmc._kwargs
+    for k in 
+    model_kwargs
+
     with numpyro.handlers.seed(rng_seed=0):
         log_joint, _ = log_density(hmm_model_hazard, (data_obs,), model_kwargs, mean_posterior)
 
     infostr += f'\nlog joint density for mean posterior parameters: {log_joint}'
-    n_free = sum([n_latent * (n_latent-1) if not 'T' in mfile else 0,
-                    n_latent * (6-1) if not 'E' in mfile else 0,
-                    n_latent * (6-1) if not 'D' in mfile else 0,])
-    bic = -2 * log_joint + n_free * jnp.log(sum(lengths))
-    infostr += f'\nbic-score for mean posterior parameters: {bic}, with {n_free} free parameters, and {sum(lengths)} n observations.'
     """
+    
     # %% write infostr to file
     print(infostr)
-    with open(os.path.join(os.path.dirname(mpath), f"{os.path.basename(mpath).replace('.pkl','.txt')}"), 'a') as f:
+    with open(os.path.join(os.path.dirname(mpath), f"{os.path.basename(mpath).replace('.pkl','.txt')}"), 'w') as f:
         f.write(infostr)
 
     fig, axs = plt.subplots(1,4, figsize=(15,2), width_ratios=(1, n_latent,6,6))
@@ -467,7 +555,6 @@ def main(mpath, basemodel, include):
         plt.show()
 
     # %% save mean posterior as json for later use
-    import json
     mean_posterior_list = {k: v.tolist() for k, v in mean_posterior.items()}
     with open(os.path.join(os.path.dirname(mpath),os.path.basename(mpath).replace('.pkl','params.json')), 'w') as file:
         json.dump(mean_posterior_list, file, ensure_ascii=False)
@@ -559,6 +646,21 @@ def main(mpath, basemodel, include):
         ax.set_yticks([0])
         ax.set_yticklabels([label])
     plt.savefig(os.path.join(os.path.dirname(mpath),os.path.basename(mpath).replace('.pkl','sample.svg')), bbox_inches='tight')
+    plt.show()
+
+    ### warmup logp
+    mpath_warmup = mpath.replace('.pkl','_warmup.pkl')
+    with open(mpath_warmup, 'rb') as file:
+        mcmc_w = pickle.load(file)
+
+    posterior_warmup = mcmc_w.get_samples(group_by_chain=True)
+
+    log_rec_w = posterior_warmup['logp']
+
+    fig, ax = plt.subplots(1, figsize=(10,2))
+    ax.plot(jnp.mean(log_rec_w.squeeze(), axis=-1).T, label=jnp.arange(log_rec_w.shape[0]))
+    plt.legend(bbox_to_anchor=(1,1))
+    plt.savefig(os.path.join(os.path.dirname(mpath_warmup),os.path.basename(mpath_warmup).replace('.pkl','logp.pdf')), bbox_inches='tight')
     plt.show()
 
 if __name__ == "__main__":

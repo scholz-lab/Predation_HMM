@@ -354,6 +354,7 @@ def main(must, oneof, avoid):
                 """
             else:
                 model_waic[mfile] = jnp.array([jnp.nan])
+                model_waic_all[mfile] = jnp.array([jnp.nan])
 
         rhat_p = [k for k in ['tr','em', 'concentration_weibull', 'scale_weibull'] if k in aligned_posterior_samples.keys()]
         mean_rhat = get_rhat(samples=aligned_posterior_samples, mean=True)
@@ -372,7 +373,7 @@ def main(must, oneof, avoid):
                 if i==best_group:
                     model_rhat[mfile] = conv_rhat
         else:
-            model_rhat[mfile] = {k:jnp.nan for k in aligned_posterior_samples.keys()}
+            model_rhat[mfile] = {k:jnp.array([jnp.nan])  for k in aligned_posterior_samples.keys()}
 
         
         extra_fields = mcmc.get_extra_fields(group_by_chain=True)
