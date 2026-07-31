@@ -12,8 +12,8 @@
 dur_scale=False
 dur_dist='lognormal'
 kernel_type='barkermh'
-iterator_index=0
-while getopts p:o:s:W:S:m:T:E:D:t:d:v:k:x:K:I: flag; do
+step_size=0.001
+while getopts p:o:s:W:S:m:T:E:D:t:d:v:k:x:K:Z: flag; do
   case $flag in
     p) pattern="${OPTARG}" ;;
     o) outid="${OPTARG}" ;;
@@ -29,7 +29,7 @@ while getopts p:o:s:W:S:m:T:E:D:t:d:v:k:x:K:I: flag; do
     k) randomkey="${OPTARG}" ;;
     x) dur_dist="${OPTARG}" ;;
     K) kernel_type="${OPTARG}" ;;
-    I) iterator_index="${OPTARG}" ;;
+    Z) step_size="${OPTARG}" ;;
   esac
 done
 
@@ -50,7 +50,7 @@ srun python -u durHMM_WTboth_fixedargs.py -j $SLURM_JOB_ID -l $SLURM_JOB_ID"_hmm
 --dur_dist $dur_dist \
 --randomkey $randomkey \
 --kernel_type $kernel_type \
---iterator_index $iterator_index
+--step_size $step_size
 
 
 mv logs/$SLURM_JOB_ID"_hmm.out" logs/$SLURM_JOB_ID"_hmm_"$outid"_n"$states".out"

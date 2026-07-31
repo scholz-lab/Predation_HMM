@@ -58,6 +58,7 @@ parser.add_argument('--duration', default='no_init', type=str, help='init or fix
 
 parser.add_argument('--init_strategy_rest', default='{"s": "init_to_uniform"}', type=str, help='init strategy for duration: data, None')
 parser.add_argument('--kernel_type', default='barkermh', type=str, help='barkermh, nuts')
+parser.add_argument('--step_size', default=0.001, type=float, help='')
 
 ### Setup ################################################################################################################################
 args = vars(parser.parse_args())
@@ -90,6 +91,7 @@ arg_duration = args['duration']
 init_rest_kwargs = json.loads(args['init_strategy_rest'])
 init_strategy_rest = init_rest_kwargs.pop('s')
 kernel_type = args['kernel_type']
+step_size = args['step_size']
 
 assert fix_transition == (arg_transition=='model_fix'), f'if fix_transition is {fix_transition} arg_duration cannot be {arg_transition}'
 assert fix_duration == (arg_duration=='model_fix' or arg_duration=='data_fix'), f'if fix_duration is {fix_duration} arg_duration cannot be {arg_duration}'
@@ -218,7 +220,7 @@ if kernel_type == 'nuts':
 if kernel_type == 'replicaexchangemc' or kernel_type == 'replicaexchangemc_mala':
     num_replicas = 10
     kernel_kwargs={'inverse_temperatures': 0.5**jnp.arange(num_replicas),
-                    'step_size': 0.001,
+                    'step_size': step_size,
                     'prob_swap': 0.1,
                     'kernel_type': kernel_type,
                     'init_strategy':init_to_custom(values=init_values, init_strategy_rest='init_to_median')}
@@ -238,8 +240,8 @@ mcmc_kwargs={'num_warmup':num_warmup,
 model = hmm_model_fw
 model_kwargs={'n_states':n_latent,
               'n_obs': n_behav,
-              'transition':params['tr'] if fix_transition else None,
-              'emission':params['em'] if fix_emission else None,
+              'transition':params['transition'] if fix_transition else None,
+              'emission':params['emission'] if fix_emission else None,
               'duration': duration_params[dur_dist] if fix_duration else arg_duration,
               'dur_dist': dur_dist,
               'dur_dim': dur_dim,

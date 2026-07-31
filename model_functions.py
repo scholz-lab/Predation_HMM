@@ -20,16 +20,16 @@ def equilibrium_distribution(p_transition):
     # Return last row
     return pinv.T[-1]
 
-def hmm_fw(tr, em, obs, seq_plate=None):
+def hmm_fw(transition, emission, obs, seq_plate=None):
     len_sequences = jnp.sum(obs>=0, axis=1)
-    equ_latent = equilibrium_distribution(tr)
+    equ_latent = equilibrium_distribution(transition)
     mask = jnp.where(obs >= 0, True, False)
 
     if seq_plate is None:
         seq_plate = numpyro.plate("sequence", obs.shape[0], dim=-1)
 
     with seq_plate as seq:
-        b_0 = em[:,obs[seq,0]].T #must be transversed so seq is front: seq, lat
+        b_0 = emission[:,obs[seq,0]].T #must be transversed so seq is front: seq, lat
         alpha_0 = jnp.log(equ_latent[None][seq]) + jnp.log(b_0) #seq, lat
         """print(equ_latent[None][seq].shape,' + ',b_0.shape,' -> ',logp_0.shape)"""
     
@@ -37,7 +37,7 @@ def hmm_fw(tr, em, obs, seq_plate=None):
         t, alpha_prev =  carry
         with seq_plate as seq:
             alpha_t = jax.scipy.special.logsumexp(alpha_prev[...,None] + 
-                                                    jnp.log(tr[None][seq]), axis=-2) + jnp.log(em[None][seq][seq,:,o_t])
+                                                    jnp.log(transition[None][seq]), axis=-2) + jnp.log(emission[None][seq][seq,:,o_t])
             
             alpha_t = jnp.where((o_t>=0)[...,None], alpha_t, alpha_prev)
             return (t+1, alpha_t), alpha_t
@@ -46,8 +46,8 @@ def hmm_fw(tr, em, obs, seq_plate=None):
         t, beta_next =  carry
         with seq_plate as seq:
             beta_t = jax.scipy.special.logsumexp(beta_next[...,None] + 
-                                                    jnp.log(tr[None][seq]) + 
-                                                    jnp.log(em[None][seq][seq,:,o_next])[...,None], axis=-1)
+                                                    jnp.log(transition[None][seq]) + 
+                                                    jnp.log(emission[None][seq][seq,:,o_next])[...,None], axis=-1)
             beta_t = jnp.where((o_next>=0)[...,None], beta_t, beta_next)
             return (t-1, beta_t), beta_t
             
@@ -62,16 +62,16 @@ def hmm_fw(tr, em, obs, seq_plate=None):
     logp_last = jax.scipy.special.logsumexp(logp_last, axis=-1)[...,None]
     return logp_last
 
-def hazard(seq, o_prev, dur_prev, dur_param, em):
+def hazard(seq, o_prev, dur_prev, dur_param, emission):
     conc, scale = dur_param['concentration'], dur_param['scale']
     hazard_func = lambda x: (scale**(-conc))*conc*x**(conc-1)
     hazard = jnp.clip(jnp.nan_to_num(hazard_func(dur_prev[seq][...,None]), nan=0.0), 1e-5, 1-1e-5)
             
-    o_prev_bool = jnp.arange(em.shape[1]) == o_prev[seq][...,None] #seq, beh
-    non_o_sum = jnp.sum(jnp.where(~o_prev_bool[:,None], em, jnp.zeros_like(em)), axis=-1) # insert dimension in o_prev_bool
+    o_prev_bool = jnp.arange(emission.shape[1]) == o_prev[seq][...,None] #seq, beh
+    non_o_sum = jnp.sum(jnp.where(~o_prev_bool[:,None], emission, jnp.zeros_like(emission)), axis=-1) # insert dimension in o_prev_bool
     non_o_sum = jnp.clip(non_o_sum, 1e-10, 1)
     normalization = hazard / non_o_sum[...,None]
-    remainder = em*normalization
+    remainder = emission*normalization
     
     modified_emission = jnp.where(o_prev_bool[:,None],                                               
                                     1-hazard, #set survival emission
@@ -79,7 +79,7 @@ def hazard(seq, o_prev, dur_prev, dur_param, em):
                                     )
     return modified_emission
 
-def hmm_viterbi(tr, em, obs, dur_param=None, duration=False, seq_plate=None, return_ll_best=False):
+def hmm_viterbi(transition, emission, obs, dur_param=None, duration=False, seq_plate=None, return_ll_best=False):
     assert not duration or dur_param is not None, f'duration is {duration} but dur_param is {type(dur_param)}'
 
     len_sequences = jnp.sum(obs>=0, axis=1)
@@ -89,28 +89,28 @@ def hmm_viterbi(tr, em, obs, dur_param=None, duration=False, seq_plate=None, ret
     if seq_plate is None:
         seq_plate = numpyro.plate("sequence", obs.shape[1], dim=-1)
 
-    equ_latent = equilibrium_distribution(tr)
+    equ_latent = equilibrium_distribution(transition)
     with seq_plate as seq:
-        b_0 = em[:,obs[0,seq]].T #must be transversed so seq is front: seq, lat
+        b_0 = emission[:,obs[0,seq]].T #must be transversed so seq is front: seq, lat
         delta_0 = jnp.log(equ_latent[None][seq]) + jnp.log(b_0) #seq, lat
         dur_0 = jnp.ones_like(delta_0)
 
     def forward_fn(carry, o_t):
         t, delta_prev, o_prev, dur_prev =  carry
         with seq_plate as seq:
-            em_t = em[None][seq]
+            em_t = emission[None][seq]
             if duration:
-                em_t = hazard(seq, o_prev, dur_prev, dur_param, em)
+                em_t = hazard(seq, o_prev, dur_prev, dur_param, emission)
             
-            delta_t = jnp.max(delta_prev[...,None] + jnp.log(tr[None][seq]), axis=-2) + jnp.log(em_t[seq,:,o_t])
+            delta_t = jnp.max(delta_prev[...,None] + jnp.log(transition[None][seq]), axis=-2) + jnp.log(em_t[seq,:,o_t])
             delta_t = jnp.where((o_t>=0)[...,None], delta_t, delta_prev)
             
-            psi_t = jnp.argmax(delta_t[...,None] + jnp.log(tr[None][seq]), axis=-2) #different sources suggest different calculations, e.g. based on delta_t instead or including em[o_t]
+            psi_t = jnp.argmax(delta_t[...,None] + jnp.log(transition[None][seq]), axis=-2) #different sources suggest different calculations, e.g. based on delta_t instead or including emission[o_t]
             
             dur_t = dur_prev
             if duration:
                 same_o = o_t[seq] == o_prev[seq]
-                same_psi = psi_t == jnp.arange(tr.shape[0])[None][seq]
+                same_psi = psi_t == jnp.arange(transition.shape[0])[None][seq]
                 add_dstep = jnp.bitwise_and(same_o[...,None], same_psi)
                 dur_t = jnp.where(add_dstep, dur_prev+1, 1)
             return (t+1, delta_t, o_t, dur_t), (delta_t, psi_t)
@@ -126,7 +126,7 @@ def hmm_viterbi(tr, em, obs, dur_param=None, duration=False, seq_plate=None, ret
     
     (t,delta_t, o_t, dur_t), (delta_stack,psi_stack) = scan(forward_fn, (1, delta_0, obs[0], dur_0), obs[1:], history=1) 
     delta_stack = jnp.vstack([delta_0[None],delta_stack])
-    psi_stack = jnp.vstack([jnp.argmax(delta_0[...,None] + jnp.log(tr[None][seq]), axis=-2)[None], psi_stack], dtype=jnp.int64)
+    psi_stack = jnp.vstack([jnp.argmax(delta_0[...,None] + jnp.log(transition[None][seq]), axis=-2)[None], psi_stack], dtype=jnp.int64)
 
     (t,best_t), best_stack_rev = scan(backward_fn, (jnp.max(len_sequences), jnp.argmax(delta_t, axis=-1)), (psi_stack[::-1], obs[::-1]), history=1)
     best_stack = best_stack_rev[::-1]
@@ -159,14 +159,14 @@ def hmm_model_fw(data, n_states, n_obs=6,
     
     if transition is None:
         transition_logits = numpyro.sample("transition_logits", numpyro.distributions.Normal(jnp.eye(n_states)*4-3, .5).to_event(1))
-        transition = numpyro.deterministic("tr", jax.nn.softmax(transition_logits)) #lat, lat
+        transition = numpyro.deterministic("transition", jax.nn.softmax(transition_logits)) #lat, lat
         if eye_constraint:
             numpyro.factor("trans_constraint", jnp.where((transition).diagonal() > 1/n_states*(n_states-1), 
                                                         0.0, -jnp.inf))
             
     if emission is None:
         emission_logits = numpyro.sample("emission_logits", numpyro.distributions.Normal(-jnp.ones((n_states, n_obs)), .5).to_event(1))
-        emission = numpyro.deterministic("em", jax.nn.softmax(emission_logits)) #lat, obs
+        emission = numpyro.deterministic("emission", jax.nn.softmax(emission_logits)) #lat, obs
 
     if not duration or duration=='exclude':
         # exclude duration
@@ -213,7 +213,7 @@ def run_mcmc(rng_key, data_obs, model_kwargs={}, kernel_kwargs={}, mcmc_kwargs={
 
     def make_kernel_fn_mala(target_log_prob_fn, seed=None):
         return tfp.mcmc.MetropolisAdjustedLangevinAlgorithm(target_log_prob_fn=target_log_prob_fn,
-                                                step_size=jnp.ones([len(inverse_temperatures), 1]) * 0.001, 
+                                                step_size=jnp.ones([len(inverse_temperatures), 1]) * 0.001 #step_size
                                                 )
     # kernel
     kernel_type = kernel_kwargs.pop('kernel_type',None)
@@ -227,6 +227,8 @@ def run_mcmc(rng_key, data_obs, model_kwargs={}, kernel_kwargs={}, mcmc_kwargs={
         inverse_temperatures = kernel_kwargs['inverse_temperatures']
         init_strategy = kernel_kwargs.pop('init_strategy',None)
         prob_swap = kernel_kwargs['prob_swap']
+        global step_size
+        step_size = kernel_kwargs['step_size']
         kernel = TFPKernel[tfp.mcmc.ReplicaExchangeMC](model=model,
                                                         inverse_temperatures=inverse_temperatures,
                                                         init_strategy=init_strategy,
