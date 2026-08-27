@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = "==3.9.12"
 dependencies = [
     "arviz<=0.19",
+    "dill>=0.4.1",
     "funsor>=0.4.5",
     "graphviz>=0.21",
     "jax[cuda12]>=0.4.30",

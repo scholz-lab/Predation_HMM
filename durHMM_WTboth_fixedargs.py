@@ -58,6 +58,7 @@ parser.add_argument('--duration', default='no_init', type=str, help='init or fix
 
 parser.add_argument('--init_strategy_rest', default='{"s": "init_to_uniform"}', type=str, help='init strategy for duration: data, None')
 parser.add_argument('--kernel_type', default='barkermh', type=str, help='barkermh, nuts')
+parser.add_argument('--step_size', default=0.001, type=float, help='')
 
 ### Setup ################################################################################################################################
 args = vars(parser.parse_args())
@@ -73,7 +74,7 @@ logfile = args['logfile']
 
 n_behav = 6 # will not change
 dur_dim = 'lxo'
-eye_constrain = False
+eye_constrain = True
 
 n_latent = args['states']
 num_warmup = args['num_warmup']
@@ -90,8 +91,7 @@ arg_duration = args['duration']
 init_rest_kwargs = json.loads(args['init_strategy_rest'])
 init_strategy_rest = init_rest_kwargs.pop('s')
 kernel_type = args['kernel_type']
-#kernel_type = 'monitoredbarkermh'
-#kernel_type = 'replicaexchangemc'
+step_size = args['step_size']
 
 assert fix_transition == (arg_transition=='model_fix'), f'if fix_transition is {fix_transition} arg_duration cannot be {arg_transition}'
 assert fix_duration == (arg_duration=='model_fix' or arg_duration=='data_fix'), f'if fix_duration is {fix_duration} arg_duration cannot be {arg_duration}'
@@ -148,11 +148,6 @@ logger.info(f"Loaded ethogram and mean duration.")
 
 # clean data
 data_list = [metric_multi.iloc[::30,c].dropna().replace(-1, np.nan).ffill().bfill().values for c in range(metric_multi.shape[1])]
-"""
-if arg_duration != 'exclude':
-    data_len = [len(d) for d in data_list]
-    data_list = [data_list[i] for i in range(len(data_len)) if (data_len[i]/60)>=5]
-    logger.info(f"Only kept recordings >=5 min duration")# and shuffled.")"""
 
 # get durations of bouts and transfrom to without duration
 if arg_duration == 'exclude':
@@ -169,33 +164,6 @@ for i,d in enumerate(data_list):
     data_obs = data_obs.at[i,:len(d)].set(d)
 logger.info(f"Converted data to jax array.")
 logger.info(f'Mean lengths of arrays: {np.mean(lengths)}')
-
-"""
-o_total = jnp.stack([jnp.sum(data_obs==o) for o in range(6)])
-goal = o_total - jnp.min(o_total)
-removed = jnp.zeros(6)
-remove_idx = []
-
-o_count = jnp.stack([jnp.sum(data_obs==o, axis=1) for o in range(6)]).T
-o_percentage = o_count/jnp.sum(o_count,axis=1)[:,None]
-
-for i in jnp.argsort(goal)[::-1]:
-    while removed[i]/goal[i] <= .9:
-        idx = jnp.argmax(o_percentage[:,i])
-        #if not any(removed + o_count[idx] > (goal+5)*2):
-        remove_idx.append(idx)
-        removed += o_count[idx]
-        o_percentage = o_percentage.at[idx].set(0)
-        
-keep_idx = jnp.array([i for i in range(len(data_obs)) if i not in remove_idx])
-data_obs = data_obs[keep_idx]
-
-logger.info(f"Reduced overrepresentation: From total_counts: {o_total} to {o_total-removed}")"""
-"""
-if arg_duration != 'exclude':
-    data_obs_len = jnp.array([jnp.sum(d>=0, axis=0) for d in data_obs])
-    data_obs = data_obs[(data_obs_len/60)>=5]
-    logger.info(f"Only kept recordings >=5 min duration")# and shuffled.")"""
 
 ### Load model param ##############################################################################################################
 params = load_modelparams(model_file, outpath)
@@ -231,12 +199,32 @@ pop_init = [k for k,v in init_values.items() if v=='None' or v is None]
 [init_values.pop(k,None) for k in pop_init]
 
 #Kernel
-kernel_kwargs={'target_accept_prob': 0.6,
-               'dense_mass':True,
-               'step_size':.001, #.5
-               'kernel_type': kernel_type,
-               'init_strategy':init_to_custom(values=init_values, init_strategy_rest='init_to_median')
-               }
+# te .4 .1
+# ted .6 .001
+if kernel_type == 'barkermh':
+    kernel_kwargs={'target_accept_prob': .4,
+                'dense_mass':False,
+                'step_size': .4, #.1
+                'adapt_step_size': False,
+                'kernel_type': kernel_type,
+                'init_strategy':init_to_custom(values=init_values, init_strategy_rest='init_to_median')
+                }
+if kernel_type == 'nuts':
+    kernel_kwargs={'target_accept_prob': 0.8,
+                'max_tree_depth':7,
+                'dense_mass':True,
+                'step_size':.1, #.5
+                'kernel_type': kernel_type,
+                'init_strategy':init_to_custom(values=init_values, init_strategy_rest='init_to_median')
+                }
+if kernel_type == 'replicaexchangemc' or kernel_type == 'replicaexchangemc_mala':
+    num_replicas = 10
+    kernel_kwargs={'inverse_temperatures': 0.5**jnp.arange(num_replicas),
+                    'step_size': step_size,
+                    'prob_swap': 0.1,
+                    'kernel_type': kernel_type,
+                    'init_strategy':init_to_custom(values=init_values, init_strategy_rest='init_to_median')}
+
 pop_nuts = [k for k,v in kernel_kwargs.items() if v=='None' or v is None]
 [kernel_kwargs.pop(k,None) for k in pop_nuts]                
 
@@ -252,12 +240,13 @@ mcmc_kwargs={'num_warmup':num_warmup,
 model = hmm_model_fw
 model_kwargs={'n_states':n_latent,
               'n_obs': n_behav,
-              'transition':params['tr'] if fix_transition else None,
-              'emission':params['em'] if fix_emission else None,
+              'transition':params['transition'] if fix_transition else None,
+              'emission':params['emission'] if fix_emission else None,
               'duration': duration_params[dur_dist] if fix_duration else arg_duration,
               'dur_dist': dur_dist,
               'dur_dim': dur_dim,
               'eye_constraint': eye_constrain, 
+              #'scale': 10
               }
 pop_model = [k for k,v in model_kwargs.items() if v=='None' or v is None]
 [model_kwargs.pop(k,None) for k in pop_model]
@@ -287,7 +276,8 @@ mcmc = run_mcmc(rng_key, data_obs,
                 kernel_kwargs=kernel_kwargs, 
                 mcmc_kwargs=mcmc_kwargs,
                 outpath=outfn,
-                model=model)
+                model=model,
+                exchange_during_sample=True)
 logger.info(mcmc.print_summary())
 
 ### Check posterior samples if low variance indicating singlular values
@@ -303,9 +293,5 @@ mean_posterior = {k: jnp.mean(v.reshape(-1, *v.shape[2:]), axis=0) for k,v in po
 
 for key, posterior in mean_posterior.items():
     logger.info(f'{key}:\n{posterior}')
-
-mean_posterior_list = {k: v.tolist() for k, v in mean_posterior.items()}
-with open(os.path.join(os.path.dirname(outfn),os.path.basename(outfn).replace('.pkl','params.json')), 'w') as file:
-    json.dump(mean_posterior_list, file, ensure_ascii=False)
 
                     

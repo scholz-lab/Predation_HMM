@@ -5,13 +5,15 @@
 #SBATCH -J numpyro_train    #job name
 #SBATCH --partition=CPU     #partition
 #SBATCH --nodes=1           #number of nodes
-#SBATCH --cpus-per-task=10   #number of cpus requested per task
+#SBATCH --cpus-per-task=4   #number of cpus requested per task
 #SBATCH --mem=0             #real memory required per node, 0 grants access to all memory on each node
 #SBATCH --time=1-00:00:00   #runtime
 
 dur_scale=False
 dur_dist='lognormal'
-while getopts p:o:s:W:S:m:T:E:D:t:d:v:k:x: flag; do
+kernel_type='barkermh'
+step_size=0.001
+while getopts p:o:s:W:S:m:T:E:D:t:d:v:k:x:K:Z: flag; do
   case $flag in
     p) pattern="${OPTARG}" ;;
     o) outid="${OPTARG}" ;;
@@ -26,6 +28,8 @@ while getopts p:o:s:W:S:m:T:E:D:t:d:v:k:x: flag; do
     d) duration="${OPTARG}" ;;
     k) randomkey="${OPTARG}" ;;
     x) dur_dist="${OPTARG}" ;;
+    K) kernel_type="${OPTARG}" ;;
+    Z) step_size="${OPTARG}" ;;
   esac
 done
 
@@ -45,6 +49,8 @@ srun python -u durHMM_WTboth_fixedargs.py -j $SLURM_JOB_ID -l $SLURM_JOB_ID"_hmm
 --duration $duration \
 --dur_dist $dur_dist \
 --randomkey $randomkey \
+--kernel_type $kernel_type \
+--step_size $step_size
 
 
 mv logs/$SLURM_JOB_ID"_hmm.out" logs/$SLURM_JOB_ID"_hmm_"$outid"_n"$states".out"
