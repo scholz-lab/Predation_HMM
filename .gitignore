@@ -9,6 +9,9 @@ functions/__pycache__/
 
 # Virtual environments
 .venv
+pyproject*.toml
+uv.lock
+.python-version
 
 #logs
 *.err

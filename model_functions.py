@@ -205,9 +205,9 @@ class MonitoredBarkerMH(BarkerMH):
         tracker.current_iteration = state.i
         return super().sample_step(state, model_args, model_kwargs)
 
-from numpyro.contrib.tfp.mcmc import TFPKernel, ReplicaExchangeMC, HamiltonianMonteCarlo
-import tensorflow_probability.substrates.jax as tfp
-import dill
+#from numpyro.contrib.tfp.mcmc import TFPKernel, ReplicaExchangeMC, HamiltonianMonteCarlo
+#import tensorflow_probability.substrates.jax as tfp
+#import dill
 
 def run_mcmc(rng_key, data_obs, model_kwargs={}, kernel_kwargs={}, mcmc_kwargs={}, outpath='mcmc.pkl', model=hmm_model_fw, exchange_during_sample=True):
 
