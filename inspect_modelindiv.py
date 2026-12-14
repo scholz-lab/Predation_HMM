@@ -28,6 +28,11 @@ from model_functions import equilibrium_distribution, hmm_viterbi, hmm_model_fw
 import arviz as az
 from numpyro_stats import waic
 
+import pandas as pd
+pd.set_option("display.max_rows", None)
+pd.set_option("display.max_columns", None)
+pd.set_option("display.expand_frame_repr", False)
+
 # %%
 def bout_duration(arr):
     """ 
@@ -246,6 +251,10 @@ def swap_symmetric_labelswitches(arr):
 # main function
 def main(mpath, basemodel, include):
     basemodel_params = load_modelparams(basemodel)
+    basemodel_std = load_modelparams(basemodel.replace('params.json','std.json'))
+    if not(basemodel is None or basemodel=='None'):
+        with open(basemodel.replace('params.json','stats.json'), "r") as file:
+            basemodel_n = json.load(file)['n_data_points']
     
     infostr = '\n### Individual analysis ###'
     infostr += f'\nMCMC file: {mpath}'
@@ -329,6 +338,7 @@ def main(mpath, basemodel, include):
 
     n_ch = mcmc.num_chains
     n_spl = mcmc.num_samples // mcmc.thinning
+    n_data_points = n_ch*n_spl
     # %% sorting samples when symetric label switching occurred
     if 'emission' in posterior_samples.keys():
         swap_index = jnp.ones((n_ch, n_spl, mcmc._kwargs['n_states']))*jnp.arange(mcmc._kwargs['n_states'])
@@ -352,8 +362,14 @@ def main(mpath, basemodel, include):
     else:
         aligned_posterior_samples = mcmc.get_samples(group_by_chain=True)
     
-    mean_posterior = {k: jnp.mean(v.reshape(-1, *v.shape[2:]),axis=0) for k, v in aligned_posterior_samples.items()}
-    mean_posterior_perchain = {k: jnp.mean(v.reshape(n_ch, -1, *v.shape[2:]),axis=1) for k, v in aligned_posterior_samples.items()}
+    mean_posterior = {k: jnp.median(v.reshape(-1, *v.shape[2:]),axis=0) for k, v in aligned_posterior_samples.items()}
+    mean_posterior_perchain = {k: jnp.median(v.reshape(n_ch, -1, *v.shape[2:]),axis=1) for k, v in aligned_posterior_samples.items()}
+    std_posterior = {k: jnp.std(v.reshape(-1, *v.shape[2:]),axis=0, ddof=1) for k, v in aligned_posterior_samples.items()}
+    if 'emission' not in mean_posterior:
+        mean_posterior['emission'] = mcmc._kwargs['emission']
+    if 'transition' not in mean_posterior:
+        mean_posterior['transition'] = mcmc._kwargs['transition']
+    mean_posterior['eq'] = equilibrium_distribution(mean_posterior['transition'])
     
     # %% plot traces using arviz
     mcmc_arviz = az.from_dict(aligned_posterior_samples)
@@ -364,12 +380,15 @@ def main(mpath, basemodel, include):
         plt.show()
     except Exception as e:
         print(f'UserWarning: arviz could not be plotted because of {e}')
+    az_summary = az.summary(mcmc_arviz, var_names=['~log'], filter_vars='like')
+    infostr += f'\n{az_summary}'
 
     #########################################################################################################################
     # %% Calculate statistics like rhat / waic / converged chains
     statistics = {}
     
     if len(good)>=2:
+        statistics['n_data_points'] = n_data_points
         with numpyro.handlers.seed(rng_seed=0):
             log_joint, _ = log_density(hmm_model_fw, (data_obs,), mcmc._kwargs, mean_posterior)
             log_joint_perchain = []
@@ -410,6 +429,24 @@ def main(mpath, basemodel, include):
         statistics['mean_rhat'] = {k:v.tolist() for k,v in mean_rhat.items()}
         rhat = get_rhat(samples=sel_posterior_samples, mean=False)
         statistics['rhat'] = {k:v.tolist() for k,v in rhat.items()}
+    
+    if not(basemodel is None or basemodel=='None'):
+        t_, p_ = stats.ttest_ind_from_stats(mean1=mean_posterior['transition'], std1=std_posterior['transition'], nobs1=n_data_points,
+                                            mean2=basemodel_params['transition'], std2=basemodel_std['transition'], nobs2=basemodel_n,    
+                                            equal_var=False)
+        statistics['welch_baseline'] = basemodel
+        statistics[f'welch_t_transition'] = t_.tolist()
+        statistics[f'welch_p_transition'] = p_.tolist()
+
+        with open(basemodel.replace('params.json','.pkl'), 'rb') as file:
+            mcmc_base = pickle.load(file)
+            base_posterior = mcmc_base.get_samples(group_by_chain=True)
+        tr_model = aligned_posterior_samples['transition'].reshape(-1, *aligned_posterior_samples['transition'].shape[2:])
+        tr_base = base_posterior['transition'].reshape(-1, *base_posterior['transition'].shape[2:])
+        U1, p_ = stats.mannwhitneyu(tr_model, tr_base, nan_policy='omit')
+        statistics[f'mannwhitney_u_transition'] = U1.tolist()
+        statistics[f'mannwhitney_p_transition'] = p_.tolist()
+        statistics[f'mannwhitney_pcorr_transition'] = (p_*p_.size).tolist()
     
     with open(os.path.join(os.path.dirname(mpath),os.path.basename(mpath).replace('.pkl','stats.json')), 'w') as file:
         json.dump(statistics, file)
@@ -503,13 +540,11 @@ def main(mpath, basemodel, include):
     plt.show()
 
 
-    if 'emission' not in mean_posterior:
-        mean_posterior['emission'] = mcmc._kwargs['emission']
-    if 'transition' not in mean_posterior:
-        mean_posterior['transition'] = mcmc._kwargs['transition']
-    mean_posterior['eq'] = equilibrium_distribution(mean_posterior['transition'])
+
+    """
     if not(basemodel is None or basemodel=='None'):
         basemodel_params['eq'] = equilibrium_distribution(basemodel_params['transition'])
+    """
     
 
     
@@ -535,16 +570,18 @@ def main(mpath, basemodel, include):
     plt.savefig(os.path.join(os.path.dirname(mpath),os.path.basename(mpath).replace('.pkl','posterior_mean.svg')), bbox_inches='tight')
     plt.show()
 
+
     if not(basemodel is None or basemodel=='None'):
+        cmap_pwo = LinearSegmentedColormap.from_list('PWO', ['#7700FF','#FFFFFF','#FFAA00'])
         fig, axs = plt.subplots(1,3, figsize=(10,2), width_ratios=(1,n_latent,6))
         for i,post in enumerate(['transition', 'emission']):
             post_refit = mean_posterior[post]
             post_base = basemodel_params[post]
             post_diff = post_refit-post_base
             print(f'{post} refit-base: {post_diff}')
-            ax = axs[i+1].imshow(np.atleast_2d(post_diff), vmin=-.3, vmax=.3, cmap='bwr')
+            ax = axs[i+1].imshow(np.atleast_2d(post_diff), vmin=-.3, vmax=.3, cmap=cmap_pwo)
             plt.colorbar(ax, ax=axs[i+1])
-        ax = axs[0].imshow(np.atleast_2d(mean_posterior['eq']-basemodel_params['eq']).T, vmin=-.5, vmax=.5, cmap='bwr')
+        ax = axs[0].imshow(np.atleast_2d(mean_posterior['eq']-basemodel_params['eq']).T, vmin=-.5, vmax=.5, cmap=cmap_pwo)
         plt.colorbar(ax, ax=axs[0])
         plt.title(f'Diff from {os.path.basename(basemodel)}')
         plt.savefig(os.path.join(os.path.dirname(mpath),os.path.basename(mpath).replace('.pkl','posterior_diffbase.svg')), bbox_inches='tight')
@@ -554,6 +591,9 @@ def main(mpath, basemodel, include):
     mean_posterior_list = {k: v.tolist() for k, v in mean_posterior.items()}
     with open(os.path.join(os.path.dirname(mpath),os.path.basename(mpath).replace('.pkl','params.json')), 'w') as file:
         json.dump(mean_posterior_list, file, ensure_ascii=False)
+    std_posterior_list = {k: v.tolist() for k, v in std_posterior.items()}
+    with open(os.path.join(os.path.dirname(mpath),os.path.basename(mpath).replace('.pkl','std.json')), 'w') as file:
+        json.dump(std_posterior_list, file, ensure_ascii=False)
 
     # %% calculate duration parameter for fixed duration
     uniq_idx = [jnp.where(jnp.diff(data_, append=-2)!=0)[0] for data_ in data_obs] #find indexes were change happened
@@ -588,11 +628,10 @@ def main(mpath, basemodel, include):
                                                 dur_param = dur_param,
                                                 duration = not without_duration
                                                 )
-    colors = plt.colormaps['viridis'](np.linspace(0, 1, n_latent+1))
-    colors[0] = np.array([1,1,1,1])
-    cmap_lat = ListedColormap(colors)
+
+    cmap_lat = ListedColormap(["#ffffff", "#d85963", "#ae8bb2", "#74c1c6"])
     fig, ax =  plt.subplots(1, figsize=(10,10), sharex=True)
-    _ = ax.imshow(data_best_latent, aspect='auto', vmin=-1, vmax=n_latent-1,cmap=cmap_lat)
+    _ = ax.imshow(data_best_latent, aspect='auto', vmin=-1, vmax=n_latent-1,cmap='CMRmap_r' if not n_latent==3 else cmap_lat)
     plt.colorbar(_, ax=ax)
     plt.savefig(os.path.join(os.path.dirname(mpath),os.path.basename(mpath).replace('.pkl','viterbi_latentonly.svg')), bbox_inches='tight')
     plt.show()
@@ -610,7 +649,7 @@ def main(mpath, basemodel, include):
         best_pred= data_best_latent[s][None]
 
         axs[s].imshow(obs[None], aspect='auto', interpolation='None', vmin=-1, vmax=6, cmap=cmap)
-        axs[s+1].imshow(best_pred, aspect='auto', vmin=0,vmax=6)
+        axs[s+1].imshow(best_pred, aspect='auto', vmin=-1,vmax=n_latent-1, cmap='CMRmap_r' if not n_latent==3 else cmap_lat)
         pos = axs[s+1].get_position()
         axs[s+1].set_position([pos.x0, pos.y0 + 0.01, pos.width, pos.height])
 
