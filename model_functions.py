@@ -213,7 +213,11 @@ def run_mcmc(rng_key, data_obs, model_kwargs={}, kernel_kwargs={}, mcmc_kwargs={
 
     def make_kernel_fn_mala(target_log_prob_fn, seed=None):
         return tfp.mcmc.MetropolisAdjustedLangevinAlgorithm(target_log_prob_fn=target_log_prob_fn,
-                                                step_size=jnp.ones([len(inverse_temperatures), 1]) * 0.001 #step_size
+                                                step_size=jnp.ones([len(inverse_temperatures), 1]) * step_size
+                                                )
+    def make_plain_mala(target_log_prob_fn, init_strategy, step_size):
+        return tfp.mcmc.MetropolisAdjustedLangevinAlgorithm(target_log_prob_fn=target_log_prob_fn,
+                                                step_size=jnp.ones([len(inverse_temperatures), 1]) * step_size
                                                 )
     # kernel
     kernel_type = kernel_kwargs.pop('kernel_type',None)
@@ -223,7 +227,8 @@ def run_mcmc(rng_key, data_obs, model_kwargs={}, kernel_kwargs={}, mcmc_kwargs={
     elif kernel_type == 'nuts':
         print('Kernel used is nuts')
         kernel = NUTS(model, **kernel_kwargs)
-    elif kernel_type == 'replicaexchangemc_mala':
+    elif kernel_type == 'replicaexchangemc_mala' or kernel_type == 'mala':
+        print('Kernel used is replicaexchangemc_mala')
         inverse_temperatures = kernel_kwargs['inverse_temperatures']
         init_strategy = kernel_kwargs.pop('init_strategy',None)
         prob_swap = kernel_kwargs['prob_swap']

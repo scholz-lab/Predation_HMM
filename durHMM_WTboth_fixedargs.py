@@ -57,7 +57,7 @@ parser.add_argument('--transition', default='no_init', type=str, help='init or f
 parser.add_argument('--duration', default='no_init', type=str, help='init or fix strategy for duration: data_init, no_init, model_fix, data_fix, exclude')
 
 parser.add_argument('--init_strategy_rest', default='{"s": "init_to_uniform"}', type=str, help='init strategy for duration: data, None')
-parser.add_argument('--kernel_type', default='barkermh', type=str, help='barkermh, nuts')
+parser.add_argument('--kernel_type', default='barkermh', type=str, help='barkermh, nuts, replicaexchangemc_mala, mala')
 parser.add_argument('--step_size', default=0.001, type=float, help='')
 
 ### Setup ################################################################################################################################
@@ -185,7 +185,7 @@ for i in range(init_dur.shape[0]):
         scale = scale.at[i].set(s)
 
 if fix_duration and arg_duration=='model_fix':
-    duration_params = {dur_dist:{k.replace(durdist,'').replace('_',''):v for k,v in params.items() if dur_dist in k}}
+    duration_params = {dur_dist:{k.replace(dur_dist,'').replace('_',''):v for k,v in params.items() if dur_dist in k}}
 else:
     duration_params = {'exponential': {'rate':(1/init_dur)},
                         'weibull': {'concentration':conc, 
@@ -222,6 +222,14 @@ if kernel_type == 'replicaexchangemc' or kernel_type == 'replicaexchangemc_mala'
     kernel_kwargs={'inverse_temperatures': 0.5**jnp.arange(num_replicas),
                     'step_size': step_size,
                     'prob_swap': 0.1,
+                    'kernel_type': kernel_type,
+                    'init_strategy':init_to_custom(values=init_values, init_strategy_rest='init_to_median')}
+
+if kernel_type == 'mala':
+    num_replicas = 1
+    kernel_kwargs={'inverse_temperatures': 0.5**jnp.arange(num_replicas),
+                    'step_size': step_size,
+                    'prob_swap': 0,
                     'kernel_type': kernel_type,
                     'init_strategy':init_to_custom(values=init_values, init_strategy_rest='init_to_median')}
 
