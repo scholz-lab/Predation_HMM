@@ -1,0 +1,29 @@
+[project]
+name = "HHMM"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = "==3.9.12"
+dependencies = [
+    "arviz<=0.19",
+    "dill>=0.4.1",
+    "funsor>=0.4.5",
+    "graphviz>=0.21",
+    "jax[cuda12]>=0.4.30",
+    "jaxlib>=0.4.30",
+    "matplotlib>=3.9.4",
+    "numpy",
+    "numpyro>=0.19.0",
+    "pandas>=2.3.3",
+    "scikit-learn>=1.6.1",
+    "scipy<1.13",
+    "submitit>=1.5.4",
+    "tensorflow>=2.20.0",
+    "tensorflow-probability>=0.25.0",
+    "torch",
+]
+
+[dependency-groups]
+dev = [
+    "ipykernel",
+]

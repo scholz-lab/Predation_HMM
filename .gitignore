@@ -1,0 +1,18 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+functions/__pycache__/
+
+# Virtual environments
+.venv
+pyproject*.toml
+uv.lock
+.python-version
+
+#logs
+*.err
+*.out
