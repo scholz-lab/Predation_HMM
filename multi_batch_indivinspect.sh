@@ -52,8 +52,8 @@ do
     do
         for FILE in `find $path -name "*.pkl" -not -name "*warmup*"`
         do
-            echo $FILE
-            sbatch batch_indivinspect.sh -m $M_te -p $DATASET $FILE
+            #echo $FILE
+            #sbatch batch_indivinspect.sh -m $M_te -p $DATASET $FILE
             :
         done
     done

@@ -1,6 +1,4 @@
 #!/bin/bash
-#N_LATENT=3
-#for STEP_SIZE in 0.1 0.05 0.01 0.005 0.001 0.0005 0.0001
 for N_LATENT in 2 3 4 #5 6
 do
     # BASELINE MODEL ####################################
@@ -10,10 +8,7 @@ do
     #sbatch batch_fit.sh -p "Exp1_WT_larvae" -o base_te_20260729 -s $N_LATENT -W 50000 -S 10000 -m None -T False -E False -D False -t eye_init -d exclude -k 20260729 -x weibull -K replicaexchangemc_mala -Z 0.001
     #sbatch batch_fit.sh -p "Exp1_WT_larvae Exp1_WT_OP50" -o base_te_20260729_celop50 -s $N_LATENT -W 50000 -S 10000 -m None -T False -E False -D False -t eye_init -d exclude -k 20260729 -x weibull -K replicaexchangemc_mala -Z 0.001
     #sbatch batch_fit.sh -p "Exp1_WT_OP50" -o base_te_20260729_op50 -s $N_LATENT -W 50000 -S 10000 -m None -T False -E False -D False -t eye_init -d exclude -k 20260729 -x weibull -K replicaexchangemc_mala -Z 0.001
-    #sbatch batch_fit.sh -p "Exp1supp_WT_mixed" -o base_te_20260729_op50 -s $N_LATENT -W 50000 -S 10000 -m None -T False -E False -D False -t eye_init -d exclude -k 20260729 -x weibull -K replicaexchangemc_mala -Z 0.001
-    # estimate all including duration 
-    #sbatch batch_fit.sh -p "Exp1_WT_larvae" -o base_ted_20260729 -s $N_LATENT -W 30000 -S 10000 -m None -T False -E False -D False -t eye_init -d data_init -k 20260729 -x weibull -K replicaexchangemc_mala -Z 0.0001
-    # estimate transition and duration fixing providing emission
+ 
     :
 done
 
